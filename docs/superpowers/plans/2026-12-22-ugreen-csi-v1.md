@@ -133,7 +133,7 @@ pub async fn run(program: &str, arguments: &[&OsStr], limit: Limit) -> Result<Ou
 - `Volume { volume_id, name, size_bytes, claim_namespace, claim_name, created_at, state, attached_node,
   reported_node, interrupted_node, error }`. `reported_node` is what CSI `ListVolumes` publishes: empty until `Attach`
   was answered three times.
-- `Attachment { generation, host_nqn, host_id, oneof transport { NvmeTcp { address, port, subsystem_nqn, volume_uuid } } }`.
+- `Attachment { generation, oneof transport { NvmeTcp { address, port, subsystem_nqn, volume_uuid, host_nqn, host_id } } }`.
 
 - [ ] Write tests: `export_name_round_trips`, `export_name_rejects_foreign_prefix`, `export_name_fits_223_bytes`,
   `same_name_same_volume_id`, `other_instance_other_volume_id`, `host_identity_is_stable_and_valid_for_253_character_node_name`,
@@ -144,7 +144,7 @@ pub async fn run(program: &str, arguments: &[&OsStr], limit: Limit) -> Result<Ou
   Outputs: `packages.{x86_64,aarch64}-linux.default` (static musl; `image` follows in task 13), `devShells`, and
   `checks.x86_64-linux.<name>` for every file `nix/tests/<name>.nix`, found by reading the directory, so that later tasks
   never edit `flake.nix` to add a test.
-  `nix build .#default` prints a static binary (`file` says "statically linked").
+  `nix build path:.#default` prints a static binary (`file` says "statically linked").
 - [ ] `nix/vm/common.nix` provides the machines that all VM tests share: `nas` (kernel 6.18.15, a second disk with ext4 on
   `/volume1`, fixed address) and `client` (current kernel, `nvme_tcp`, `nvme-cli`, fixed address). Check `machines` boots both
   and asserts kernel versions, the ext4 mount, loadable `nvmet_tcp` and a ping.
