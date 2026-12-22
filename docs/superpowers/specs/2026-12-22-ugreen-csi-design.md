@@ -356,7 +356,8 @@ The plugin finds the volume's disks through `/sys` by volume ID, not by what is 
 4. Delete the connections and wait until they are gone.
 
 Steps 1 and 2 run in a separate process with a time limit, because they hang while the NAS is away. In that
-situation the driver reports an error and retries. It never throws away unwritten data by itself.
+situation the driver reports an error and retries. **It never gives a volume up by itself**, however long that takes:
+only a person may decide that unwritten data is lost.
 
 **ext4 can stop after an error** while the NAS answers normally. It then writes nothing any more, also not what
 applications wrote shortly before, and step 1 can never succeed. The plugin does not unmount such a volume by
@@ -605,9 +606,6 @@ levels 1 to 3 on every change.
   is known: stop the workloads first.
 - Speed and memory use on a Raspberry Pi 4.
 - Whether a node shuts down cleanly while the NAS is away.
-- Whether unstage should give up a file system that has stopped after an error without being asked. Waiting does not
-  bring the missing data to the NAS, but going on by itself could hide that something got lost. Until the owner
-  decides, it needs `node abandon`.
 - The size of the project. Comparable code suggests roughly 4,000 to 6,000 lines plus at least as much for
   tests. That is a guess.
 
@@ -633,3 +631,5 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
 12. `node abandon` looks again after the confirmation, can be repeated after an interruption, and needs the state
     directory.
 13. The plugin completes running work before it ends.
+14. The owner has decided that the driver never gives a volume up by itself, also when its file system has stopped after
+    an error. Waiting does not bring the missing data back, but going on could hide that something got lost.

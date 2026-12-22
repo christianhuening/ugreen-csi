@@ -31,6 +31,8 @@ behaviour; this plan decides files, names and tests.
   volume's lock. A cancelled request never cancels the work. A second call for a busy volume returns `ABORTED`.
 - A record reaches the disk (write, fsync, rename, fsync of the directory) before the step it announces.
 - The node plugin never formats. The agent never writes 0 to a namespace's `enable`.
+- The driver never gives a volume with unwritten data up by itself, whatever has failed and however long it takes. Only a
+  person does that, with `node abandon` and a confirmation. Error messages name the command.
 - Work on branch `v1`. Commit after every task step that leaves the tests green. Commit messages end with
   `Co-Authored-By: <the model that wrote the commit> <noreply@anthropic.com>`.
 - VM tests are run with `scripts/vm-test <name>`, never with `nix build` or `nix flake check`, and without changing system settings.
