@@ -2,7 +2,9 @@
 //! touches them or the kernel's target.
 
 pub mod fence;
+pub mod files;
 pub mod nvmet;
 pub mod preflight;
+pub mod record;
 pub mod settings;
 pub mod target;
