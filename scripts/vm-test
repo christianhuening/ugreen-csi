@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Runs VM tests as the current user: scripts/vm-test <name>...
+#
+# <name> stands for nix/tests/<name>.nix. Several tests run side by side. Each writes its log to
+# target/vm-tests/<name>.log. The exit code is 0 if all tests passed.
+#
+# Building a test with Nix would start its machines as one of Nix's build users, who may not open
+# /dev/kvm on every machine. So Nix only builds the test driver, and this script runs it.
+set -euo pipefail
+# Every test gets its own process group. Stopping the group also stops the test's machines.
+set -m
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: scripts/vm-test <name>..." >&2
+  exit 2
+fi
+
+repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+log_directory="$repository/target/vm-tests"
+mkdir -p "$log_directory"
+
+declare -A process_ids=() # of the running tests, by name
+temporary_directories=()
+
+stop_and_clean_up() {
+  local name temporary_directory
+  for name in "${!process_ids[@]}"; do
+    kill -TERM -- "-${process_ids[$name]}" 2>/dev/null || true
+  done
+  wait
+  for temporary_directory in "${temporary_directories[@]}"; do
+    rm -rf -- "$temporary_directory"
+  done
+}
+trap stop_and_clean_up EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# This repository has SHA-256 objects, which Nix cannot read. So Nix gets a copy of the files that Git
+# does not ignore, as they are in the working tree.
+source_directory=$(mktemp -d "${TMPDIR:-/tmp}/vm-test-source.XXXXXX")
+temporary_directories+=("$source_directory")
+git -C "$repository" ls-files -z --cached --others --exclude-standard |
+  tar -C "$repository" --create --null --files-from=- --ignore-failed-read |
+  tar -C "$source_directory" --extract
+
+run_driver() {
+  cd "$1"
+  # The driver keeps the machines' state in XDG_RUNTIME_DIR, which other tests must not share.
+  XDG_RUNTIME_DIR=$1 TMPDIR=$1 exec ./driver/bin/nixos-test-driver
+}
+
+failed_tests=()
+
+report() {
+  local name=$1 exit_code=$2
+  echo "$name: exit code $exit_code, log in $log_directory/$name.log"
+  if [ "$exit_code" -ne 0 ]; then
+    failed_tests+=("$name")
+    tail -n 40 "$log_directory/$name.log"
+  fi
+}
+
+for name in "$@"; do
+  # A short path, because the machines' sockets lie in it and a socket's path has at most 107 characters.
+  run_directory=$(mktemp -d "${TMPDIR:-/tmp}/vm-test.XXXXXX")
+  temporary_directories+=("$run_directory")
+  echo "$name: building"
+  exit_code=0
+  nix build --out-link "$run_directory/driver" \
+    "path:$source_directory#checks.x86_64-linux.$name.driver" >"$log_directory/$name.log" 2>&1 || exit_code=$?
+  if [ "$exit_code" -ne 0 ]; then
+    report "$name" "$exit_code"
+    continue
+  fi
+  echo "$name: running"
+  run_driver "$run_directory" >>"$log_directory/$name.log" 2>&1 </dev/null &
+  process_ids[$name]=$!
+done
+
+for name in "$@"; do
+  if [ -n "${process_ids[$name]:-}" ]; then
+    exit_code=0
+    wait "${process_ids[$name]}" || exit_code=$?
+    unset "process_ids[$name]"
+    report "$name" "$exit_code"
+  fi
+done
+
+if [ "${#failed_tests[@]}" -ne 0 ]; then
+  echo "failed: ${failed_tests[*]}"
+  exit 1
+fi
