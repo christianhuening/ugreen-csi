@@ -6,6 +6,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// How long to wait for a program.
@@ -36,6 +37,16 @@ pub async fn run(
     arguments: &[&OsStr],
     limit: Limit,
 ) -> Result<Output, ProcessError> {
+    run_with_input(program, arguments, Vec::new(), limit).await
+}
+
+/// Like `run`, and gives the program `input` to read on its standard input.
+pub async fn run_with_input(
+    program: &str,
+    arguments: &[&OsStr],
+    input: Vec<u8>,
+    limit: Limit,
+) -> Result<Output, ProcessError> {
     let start_error = |source| ProcessError::Start {
         program: program.to_string(),
         source,
@@ -45,9 +56,9 @@ pub async fn run(
         source,
     };
 
-    let child = Command::new(program)
+    let mut child = Command::new(program)
         .args(arguments)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -56,8 +67,23 @@ pub async fn run(
     let process_id = child
         .id()
         .ok_or_else(|| wait_error(io::Error::other("no process ID")))?;
+    let standard_input = child.stdin.take();
     // A task of its own, because the program must be looked after even when nobody waits for it any more.
-    let mut completion = tokio::spawn(child.wait_with_output());
+    let mut completion = tokio::spawn(async move {
+        let write_input = async {
+            match standard_input {
+                Some(mut standard_input) => standard_input.write_all(&input).await,
+                None => Ok(()),
+            }
+        };
+        // Side by side, because a program may write output before it has read all of its input.
+        let (written, output) = tokio::join!(write_input, child.wait_with_output());
+        match written {
+            // The program did not want the rest. Its output and exit status say whether that is a problem.
+            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
+            Ok(()) | Err(_) => output,
+        }
+    });
 
     let finished = match limit {
         Limit::None => completion.await,
@@ -102,6 +128,30 @@ mod tests {
             assert_eq!(output.stderr, b"problem");
             assert_eq!(output.status.code(), Some(3));
         }
+    }
+
+    /// `cat` answers while it still reads, so both pipes are full at times.
+    #[tokio::test]
+    async fn run_with_input_hands_over_everything() {
+        let input = b"0123456789abcdef".repeat(100_000);
+        let limit = Limit::Within(Duration::from_secs(20));
+        let output = run_with_input("cat", &[], input.clone(), limit)
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout == input);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ignores_its_input_still_gives_its_output() {
+        let script = OsStr::new("exec <&-; printf problem >&2; exit 3");
+        let arguments = [OsStr::new("-c"), script];
+        let input = vec![0; 1_000_000];
+        let output = run_with_input("sh", &arguments, input, Limit::None)
+            .await
+            .unwrap();
+        assert_eq!(output.stderr, b"problem");
+        assert_eq!(output.status.code(), Some(3));
     }
 
     #[tokio::test]

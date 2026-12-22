@@ -334,7 +334,8 @@ interrupted growth and calls `restore_reservation`; if that lacks space, it logs
 ```rust
 pub struct TableSpec { pub name: &'static str, pub rules: String }
 pub async fn apply(table: &TableSpec) -> Result<(), NftError>;      // one transaction: delete and re-create our table only
-pub async fn is_applied(table: &TableSpec) -> Result<bool, NftError>;  // compares a hash stored as the table's comment and the rule count
+pub async fn check(table: &TableSpec) -> Result<(), NftError>;      // dry run: would the kernel take the table? Changes nothing
+pub async fn is_applied(table: &TableSpec) -> Result<bool, NftError>;  // compares the complete listing of the table
 pub fn agent_table(storage: IpAddr, nvme_port: u16, agent_port: u16, clients: &[IpNet]) -> TableSpec;   // table inet ugreen_csi_agent
 pub fn node_table(storage: IpAddr, nvme_port: u16) -> TableSpec;    // table inet ugreen_csi_node: forward hook, drop
 pub struct Finding { pub name: &'static str, pub level: Level, pub message: String }   // Level::{Pass, Warn, Fail}

@@ -26,7 +26,7 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked
+      - run: cargo clippy --all-targets --all-features --locked
       - run: cargo test --locked
       - run: cargo deny --locked check
 

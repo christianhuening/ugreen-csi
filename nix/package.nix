@@ -1,5 +1,11 @@
 # The ugreen-csi program. Called with `pkgsStatic.callPackage`, it becomes a static binary.
-{ lib, rustPlatform }:
+{
+  lib,
+  rustPlatform,
+  # Adds the programs that VM tests use to call parts of the driver:
+  #   self.packages.x86_64-linux.default.override { testSupport = true; }
+  testSupport ? false,
+}:
 
 let
   manifest = (lib.importTOML ../Cargo.toml).package;
@@ -19,6 +25,7 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
+  buildFeatures = lib.optional testSupport "test-support";
 
   # `cargo test` runs in CI. Here it would build everything a second time.
   doCheck = false;
