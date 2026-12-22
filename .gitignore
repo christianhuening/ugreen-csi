@@ -1,0 +1,7 @@
+/target/
+/result
+/result-*
+/.worktrees/
+/.superpowers/
+/.direnv/
+__pycache__/
