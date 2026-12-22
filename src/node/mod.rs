@@ -1,4 +1,7 @@
-//! The node plugin's building blocks. They work on this node only, and nothing here ever formats a disk.
+//! The node plugin. It works on this node only, and nothing here ever formats a disk.
+//!
+//! [`service`] answers Kubernetes, [`volume`] decides what happens in which order, and the other modules are its
+//! building blocks. [`machine`] lies between them, so that tests can try the order without disks.
 //!
 //! Staging a volume takes these steps in this order. What a step needs from the one before is an argument that
 //! only that step can make, so leaving one out does not compile:
@@ -9,14 +12,15 @@
 //!    [`nvme::NvmeHost::connect`], which refuses while such a connection is left.
 //! 3. [`nvme::NvmeHost::find_disk`] gives a [`nvme::Disk`].
 //! 4. [`nvme::NvmeHost::tune`] makes it a [`nvme::TunedDisk`].
-//! 5. [`filesystem::check`] makes it a [`filesystem::CheckedDisk`].
+//! 5. [`filesystem::check`] makes it a [`filesystem::CheckedDisk`]. If the connection was left over and
+//!    [`nvme::NvmeHost::disk_use`] finds the disk busy, [`filesystem::CheckedDisk::already_mounted`] does.
 //! 6. [`mounts::mount_ext4`] stores the stage record, mounts, and gives the staging [`mounts::MountEntry`].
 //! 7. [`filesystem::grow_if_smaller`] and [`filesystem::apply_group`].
 //! 8. [`mounts::place_private_clone`] shows the staging mount in the pod's directory.
 //!
 //! Unstaging it takes these:
 //!
-//! 1. [`filesystem::sync`], unless the disk is dead.
+//! 1. [`filesystem::sync`], unless the disk is dead or dies meanwhile.
 //! 2. [`mounts::unmount_all`].
 //! 3. [`nvme::NvmeHost::disk_use`] for every disk of the volume. If one is busy, stop here.
 //! 4. [`nvme::NvmeHost::delete_and_wait`] for every connection of the volume.
@@ -24,18 +28,112 @@
 //! Run all steps for a volume in one spawned task that owns the volume's lock. What a step has started goes on
 //! when its future is dropped, and then nobody would keep the next call away from the disk.
 
+pub mod abandon;
 pub mod check;
+#[cfg(test)]
+mod fake_machine;
 pub mod filesystem;
 pub mod helper;
+pub mod machine;
 pub mod mounts;
 pub mod nvme;
+pub mod preflight;
+pub mod service;
 pub mod stage_record;
+pub mod step;
+pub mod volume;
 
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::watch;
+use tonic::service::Routes;
+
+use crate::identity::IdentityService;
+use crate::nft;
+use crate::proto::csi::identity_server::IdentityServer;
+use crate::proto::csi::node_server::NodeServer;
+use crate::serve::{self, ServeError};
+use machine::ThisNode;
+use nvme::NvmeHost;
+use preflight::NodeChecks;
+use service::NodeService;
+use stage_record::StageRecords;
+
+/// The options of `ugreen-csi node`.
+#[derive(Debug, clap::Args)]
+pub struct NodeSettings {
+    /// The unix socket on which Kubernetes calls.
+    #[arg(long, value_name = "SOCKET")]
+    pub csi_address: PathBuf,
+    /// The name of this node in Kubernetes.
+    #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub node_name: String,
+    /// The directory of the kubelet, at the same path as on the host. Usually /var/lib/kubelet.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub kubelet_directory: PathBuf,
+    /// The IP address under which the NAS serves its volumes, the same as in the agent's settings.
+    #[arg(long, value_name = "ADDRESS", value_parser = preflight::parse_storage_address)]
+    pub storage_address: IpAddr,
+    /// The port that belongs to the storage address.
+    #[arg(long, value_name = "PORT", default_value_t = 4420, value_parser = clap::value_parser!(u16).range(1..))]
+    pub storage_port: u16,
+    /// Where the plugin writes down which disks are mounted. Has to outlive the container.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub state_directory: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub enum NodeError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Serve(#[from] ServeError),
+}
+
+/// Runs the node plugin until the process is told to end.
+pub async fn run(settings: NodeSettings) -> Result<(), NodeError> {
+    let NodeSettings {
+        csi_address,
+        node_name,
+        kubelet_directory,
+        storage_address,
+        storage_port,
+        state_directory,
+    } = settings;
+    let stop = serve::stop_signal()?;
+    let records = StageRecords::open(&state_directory)?;
+
+    // The first check comes before the first call, so that no pod gets a volume from a node without a firewall.
+    let checks = NodeChecks {
+        kubelet_directory,
+        firewall: nft::node_table(storage_address, storage_port),
+    };
+    let (sender, problem) = watch::channel(Some("the first check has not ended yet".to_string()));
+    preflight::report(&sender, checks.problem().await);
+    let checking = tokio::spawn(checks.repeat(sender));
+
+    let machine = ThisNode {
+        nvme: NvmeHost::default(),
+        records,
+        problem: problem.clone(),
+    };
+    let service = NodeService::new(machine, node_name, (storage_address, storage_port));
+    let busy_volumes = service.busy_volumes();
+    let routes = Routes::new(IdentityServer::new(IdentityService::new(problem)))
+        .add_service(NodeServer::new(service));
+    let result = serve::on_unix_socket(&csi_address, routes, stop).await;
+    // The server has only waited for requests that are still open. If the rest takes too long as well, Kubernetes
+    // ends the container.
+    busy_volumes.wait_until_done().await;
+    checking.abort();
+    Ok(result?)
+}
 
 /// The number under which the kernel knows a block device. Number and name both belong to one disk for as long as
 /// that disk is open or mounted, even if the disk itself is gone; after that, both are given out again.

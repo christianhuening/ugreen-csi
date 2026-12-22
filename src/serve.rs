@@ -93,7 +93,7 @@ mod tests {
         let socket = directory.path().join("csi.sock");
         for _run in 0..2 {
             let (stop, stopped) = oneshot::channel();
-            let routes = Routes::new(IdentityServer::new(IdentityService));
+            let routes = Routes::new(IdentityServer::new(IdentityService::always_ready()));
             let serving = on_unix_socket(&socket, routes, async { stopped.await.unwrap() });
             let calling = async {
                 let mut client = IdentityClient::new(connect_when_ready(&socket).await);
@@ -111,7 +111,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("data");
         fs::write(&file, "important").unwrap();
-        let routes = Routes::new(IdentityServer::new(IdentityService));
+        let routes = Routes::new(IdentityServer::new(IdentityService::always_ready()));
         let error = on_unix_socket(&file, routes, std::future::pending())
             .await
             .unwrap_err();

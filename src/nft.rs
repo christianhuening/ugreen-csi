@@ -14,7 +14,7 @@
 //!   not look at packets that are dropped anyway.
 
 use std::ffi::OsStr;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::Output;
 use std::time::Duration;
 
@@ -120,6 +120,23 @@ pub fn node_table(storage: IpAddr, nvme_port: u16) -> TableSpec {
     TableSpec {
         name: "ugreen_csi_node",
         rules,
+    }
+}
+
+/// The IPv4 address in `::ffff:192.0.2.11` or in the outdated form `::192.0.2.11`.
+///
+/// No machine in a network has such an address, so firewall rules with it would protect nothing and let nobody
+/// in. Besides, nft may list the outdated form differently from how Rust writes it, and then
+/// `is_applied` never recognises the table.
+pub fn ipv4_written_as_ipv6(address: IpAddr) -> Option<Ipv4Addr> {
+    match address {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(address) => address.to_ipv4_mapped().or_else(|| {
+            // `::`, `::1` and the other very small numbers are ordinary IPv6 addresses.
+            address
+                .to_ipv4()
+                .filter(|ipv4_address| u32::from(*ipv4_address) > 0xffff)
+        }),
     }
 }
 

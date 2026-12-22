@@ -155,7 +155,8 @@ for name in "${value_sets[@]}"; do
     | (.volumes[] | select(.name == "plugin-directory") | .hostPath.path) as $directory
     | (.containers | map({(.name): .args}) | add) as $arguments
     | (["--csi-address=\($directory)/csi.sock", "--state-directory=\($directory)"] - $arguments.driver == [])
-    and (["--kubelet-registration-path=\($directory)/csi.sock"] - $arguments.registrar == [])'
+    and (["--kubelet-registration-path=\($directory)/csi.sock"] - $arguments.registrar == [])
+    and any(.containers[] | select(.name == "driver") | .env[]; . == {name: "UGREEN_CSI_STATE_DIRECTORY", value: $directory})'
   holds "the health checks ask the port on which the liveness probe container answers" "$objects" '
     [.[].spec.template.spec.containers // empty
      | (.[] | select(.name == "driver") | .livenessProbe // .readinessProbe | .httpGet.port) as $port

@@ -54,6 +54,9 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # For `ugreen-csi node abandon`, which a person runs in this container.
+            - name: UGREEN_CSI_STATE_DIRECTORY
+              value: {{ $pluginDirectory | quote }}
           # Whether this node has what the driver needs. It says nothing about the NAS.
           #
           # There is no liveness probe on purpose: the driver checks its node again and again by itself, and a restart

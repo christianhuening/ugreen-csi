@@ -1,5 +1,6 @@
 //! The CSI identity service, the same for the controller and the node plugin.
 
+use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
 use crate::names::DRIVER_NAME;
@@ -12,7 +13,20 @@ use crate::proto::csi::{
     GetPluginInfoResponse, PluginCapability, ProbeRequest, ProbeResponse,
 };
 
-pub struct IdentityService;
+pub struct IdentityService {
+    problem: watch::Receiver<Option<String>>,
+}
+
+impl IdentityService {
+    /// `problem` says why this program cannot do its work at the moment, or `None` if it can.
+    pub fn new(problem: watch::Receiver<Option<String>>) -> Self {
+        Self { problem }
+    }
+
+    pub fn always_ready() -> Self {
+        Self::new(watch::channel(None).1)
+    }
+}
 
 #[tonic::async_trait]
 impl Identity for IdentityService {
@@ -49,10 +63,38 @@ impl Identity for IdentityService {
     }
 
     /// Says nothing about the NAS: restarting this process would not bring it back.
+    ///
+    /// A problem is an error and not `ready: false`, because only an error can say what is wrong.
     async fn probe(
         &self,
         _request: Request<ProbeRequest>,
     ) -> Result<Response<ProbeResponse>, Status> {
-        Ok(Response::new(ProbeResponse { ready: Some(true) }))
+        match &*self.problem.borrow() {
+            None => Ok(Response::new(ProbeResponse { ready: Some(true) })),
+            Some(problem) => Err(Status::failed_precondition(problem)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::Code;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_names_the_problem_as_long_as_there_is_one() {
+        let (sender, problem) = watch::channel(Some("no multipath".to_string()));
+        let service = IdentityService::new(problem);
+        let status = service.probe(Request::new(ProbeRequest {})).await;
+        let status = status.unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(status.message(), "no multipath");
+
+        sender.send(None).unwrap();
+        for service in [service, IdentityService::always_ready()] {
+            let answer = service.probe(Request::new(ProbeRequest {})).await;
+            assert_eq!(answer.unwrap().into_inner().ready, Some(true));
+        }
     }
 }

@@ -25,7 +25,7 @@ name = "target-tool"
 required-features = ["test-support"]
 
 [dependencies]
-clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+clap = { version = "4", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
 ipnet = "2"
 libc = "0.2"
 prost = "0.14"

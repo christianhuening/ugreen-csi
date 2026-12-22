@@ -3,6 +3,7 @@
 //! What is mounted is read from `/proc/self/mountinfo` alone. A mounted path is never looked at itself, because
 //! that waits for the NAS.
 
+use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::io;
@@ -10,13 +11,14 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rustix::fs::CWD;
+use rustix::fs::{AtFlags, CWD, StatxFlags};
 use rustix::mount::{MountFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags};
 use thiserror::Error;
 
-use super::filesystem::CheckedDisk;
+use super::filesystem::{self, CheckedDisk};
 use super::helper::{self, HelperError, Task};
-use super::stage_record::StageRecords;
+use super::stage_record::{StageRecords, StagedVolume};
+use super::step::{self, Step};
 use super::{DeviceNumber, invalid_data, on_blocking_thread, while_doing};
 use crate::sys;
 
@@ -31,6 +33,15 @@ pub struct MountEntry {
     /// The options of this mount, such as `ro`. Other mounts of the same disk can have different ones.
     pub options: Vec<String>,
     pub propagation: Propagation,
+    /// ext4 has found an error and does not write any more, whatever `options` say. This holds for every mount of the
+    /// disk, until the last one is gone. Only kernels from 6.15 on tell it.
+    pub stopped_after_error: bool,
+}
+
+impl MountEntry {
+    pub fn is_read_only(&self) -> bool {
+        self.options.iter().any(|option| option == "ro")
+    }
 }
 
 /// What happens to mounts that are made below a mount later.
@@ -49,13 +60,62 @@ pub fn top_mount(path: &Path) -> io::Result<Option<MountEntry>> {
     Ok(top_of(mounts_at(path)?)?.map(|mount| mount.entry))
 }
 
+/// The disks that are mounted at exactly this path, in no particular order.
+pub fn disks_at(path: &Path) -> io::Result<Vec<DeviceNumber>> {
+    let mounts = mounts_at(path)?.into_iter();
+    Ok(mounts.map(|mount| mount.entry.device).collect())
+}
+
 /// All mounts at exactly this path, in no particular order.
 fn mounts_at(path: &Path) -> io::Result<Vec<MountLine>> {
     let Some(path) = resolve(path)? else {
         return Ok(Vec::new());
     };
-    let table = fs::read(MOUNT_TABLE).map_err(while_doing(format!("cannot read {MOUNT_TABLE}")))?;
-    mounts_in(&table, &path)
+    mounts_in(&read_mount_table()?, &path)
+}
+
+fn read_mount_table() -> io::Result<Vec<u8>> {
+    fs::read(MOUNT_TABLE).map_err(while_doing(format!("cannot read {MOUNT_TABLE}")))
+}
+
+/// Every mount of one of these disks.
+pub fn mounts_of(disks: &[DeviceNumber]) -> io::Result<Vec<MountEntry>> {
+    mounts_of_in(&read_mount_table()?, disks)
+}
+
+fn mounts_of_in(table: &[u8], disks: &[DeviceNumber]) -> io::Result<Vec<MountEntry>> {
+    let mounts = parse_table(table)?.into_iter().map(|mount| mount.entry);
+    Ok(mounts
+        .filter(|mount| disks.contains(&mount.device))
+        .collect())
+}
+
+/// The paths other than `staging` at which a volume is mounted: the directories of pods, and what Kubernetes
+/// derives from them for single containers. `disks` are the volume's disks that still exist. Those that are gone
+/// are recognised by the layers at the staging path.
+pub fn mounted_elsewhere(staging: &Path, disks: &[DeviceNumber]) -> io::Result<BTreeSet<PathBuf>> {
+    let layers = mounts_at(staging)?;
+    let mut all_disks: Vec<DeviceNumber> = layers.iter().map(|mount| mount.entry.device).collect();
+    all_disks.extend(disks);
+    let mounts = mounts_of(&all_disks)?.into_iter();
+    let mut mount_points: BTreeSet<PathBuf> = mounts.map(|mount| mount.mount_point).collect();
+    for layer in &layers {
+        mount_points.remove(&layer.entry.mount_point);
+    }
+    Ok(mount_points)
+}
+
+/// The mount through which a path is reached. Looks at the path itself, so it is not meant for a volume.
+pub fn mount_containing(path: &Path) -> io::Result<MountEntry> {
+    let status = rustix::fs::statx(CWD, path, AtFlags::empty(), StatxFlags::MNT_ID)
+        .map_err(while_doing(format!("cannot look at {}", path.display())))?;
+    parse_table(&read_mount_table()?)?
+        .into_iter()
+        .find(|mount| {
+            status.stx_mask & StatxFlags::MNT_ID.bits() != 0 && mount.id == status.stx_mnt_id
+        })
+        .map(|mount| mount.entry)
+        .ok_or_else(|| io::Error::other(format!("the mount of {} is unknown", path.display())))
 }
 
 /// The path without symbolic links, as the kernel writes it in the mount table. The last part is taken as it is,
@@ -103,20 +163,22 @@ struct MountLine {
 }
 
 fn mounts_in(table: &[u8], path: &Path) -> io::Result<Vec<MountLine>> {
-    let mut mounts_here = Vec::new();
-    for line in table
-        .split(|byte| *byte == b'\n')
+    let mut mounts = parse_table(table)?;
+    mounts.retain(|mount| mount.entry.mount_point == path);
+    Ok(mounts)
+}
+
+fn parse_table(table: &[u8]) -> io::Result<Vec<MountLine>> {
+    let lines = table.split(|byte| *byte == b'\n');
+    lines
         .filter(|line| !line.is_empty())
-    {
-        let mount = parse_line(line).ok_or_else(|| {
-            let line = String::from_utf8_lossy(line);
-            invalid_data(format!("cannot understand {line:?} in {MOUNT_TABLE}"))
-        })?;
-        if mount.entry.mount_point == path {
-            mounts_here.push(mount);
-        }
-    }
-    Ok(mounts_here)
+        .map(|line| {
+            parse_line(line).ok_or_else(|| {
+                let line = String::from_utf8_lossy(line);
+                invalid_data(format!("cannot understand {line:?} in {MOUNT_TABLE}"))
+            })
+        })
+        .collect()
 }
 
 /// The uppermost of all mounts at one path.
@@ -136,7 +198,8 @@ fn top_of(mut mounts: Vec<MountLine>) -> io::Result<Option<MountLine>> {
     Ok(top)
 }
 
-/// Reads `<id> <parent> <device> <root> <mount point> <options> [<optional field>...] - <more>`.
+/// Reads `<id> <parent> <device> <root> <mount point> <options> [<optional field>...] - <type> <source>
+/// <options of the file system>`.
 fn parse_line(line: &[u8]) -> Option<MountLine> {
     let mut fields = line.split(|byte| *byte == b' ');
     let mut next_text = || std::str::from_utf8(fields.next()?).ok();
@@ -157,6 +220,8 @@ fn parse_line(line: &[u8]) -> Option<MountLine> {
             propagation = Propagation::ReceivesOnly;
         }
     }
+    // Not read as text, because other file systems can write anything there.
+    let mut file_system_options = fields.nth(2)?.split(|byte| *byte == b',');
     Some(MountLine {
         id,
         parent,
@@ -165,6 +230,7 @@ fn parse_line(line: &[u8]) -> Option<MountLine> {
             device,
             options: options.split(',').map(str::to_string).collect(),
             propagation,
+            stopped_after_error: file_system_options.any(|option| option == b"emergency_ro"),
         },
     })
 }
@@ -266,17 +332,25 @@ fn parse_commit(option: &str) -> Option<u32> {
 pub async fn mount_ext4(
     disk: CheckedDisk,
     records: &StageRecords,
-    staging: &Path,
+    path: &Path,
     options: &MountOptions,
 ) -> io::Result<MountEntry> {
     let records = records.clone();
-    let staging = resolve_existing(staging)?;
+    let staging = resolve_existing(path)?;
     let flags = options.flags;
     let ext4_options = options.for_ext4()?;
-    on_blocking_thread(move || {
-        let CheckedDisk(tuned) = &disk;
-        let found = &tuned.disk;
-        records.store(found.export.volume, found.export.generation, found.device)?;
+    let is_already_mounted = disk.is_already_mounted;
+    let mount = on_blocking_thread(move || {
+        let found = &disk.tuned.disk;
+        records.store(
+            found.export.volume,
+            &StagedVolume {
+                generation: found.export.generation,
+                device: found.device,
+                staging: staging.clone(),
+            },
+        )?;
+        step::before(Step::Mount);
         rustix::mount::mount(
             found.path(),
             &staging,
@@ -291,7 +365,12 @@ pub async fn mount_ext4(
         )))?;
         expect_on_top(&staging, found.device)
     })
-    .await
+    .await?;
+    // If it is the same file system as before, an error that nobody has received yet still counts.
+    if !is_already_mounted {
+        filesystem::forget_sync(path);
+    }
+    Ok(mount)
 }
 
 /// Shows the disk of a staging mount at `target`, over whatever is mounted there, in one step: `target` is never
@@ -366,6 +445,23 @@ pub async fn unmount_all(path: &Path, limit: Duration) -> Result<(), HelperError
     }
 }
 
+/// Takes one of `disks` after the other away from `path`, even if they are in use, until nothing or another disk is
+/// left there. Whoever uses a disk keeps it, but nobody finds it at the path any more. Returns what is left.
+///
+/// Only for disks that are gone: otherwise the last unmount writes everything back and can wait for the NAS.
+pub fn unmount_lazily(path: &Path, disks: &[DeviceNumber]) -> io::Result<Option<MountEntry>> {
+    loop {
+        match top_mount(path)? {
+            Some(top) if disks.contains(&top.device) => {
+                let flags = UnmountFlags::DETACH | UnmountFlags::NOFOLLOW;
+                rustix::mount::unmount(&top.mount_point, flags)
+                    .map_err(while_doing(format!("cannot unmount {}", path.display())))?;
+            }
+            left => return Ok(left),
+        }
+    }
+}
+
 /// The part of [`unmount_all`] that runs in a process of its own.
 ///
 /// It removes only what is mounted at its start. When an unmount has waited for the NAS for a long time, its
@@ -429,12 +525,32 @@ mod tests {
                 device: DeviceNumber { major: 0, minor: 6 },
                 options: vec!["rw".to_string(), "nosuid".to_string()],
                 propagation: Propagation::Shared,
+                stopped_after_error: false,
             })
         );
         assert_eq!(find("/").unwrap().unwrap().device.to_string(), "253:0");
         for nothing in ["/de", "/dev/pts", "/data/kube", "/data/pods"] {
             assert_eq!(find(nothing).unwrap(), None, "{nothing}");
         }
+    }
+
+    #[test]
+    fn mounts_of_a_disk_are_found_in_every_layer() {
+        let disk = |minor| DeviceNumber { major: 259, minor };
+        let paths = |disks: &[DeviceNumber]| -> Vec<String> {
+            let mounts = mounts_of_in(MOUNT_TABLE, disks).unwrap();
+            let mounts = mounts.iter();
+            mounts
+                .map(|mount| mount.mount_point.display().to_string())
+                .collect()
+        };
+        assert_eq!(
+            paths(&[disk(2)]),
+            ["/data/kube let/a\\b\tc\nd", "/data/pods/one"]
+        );
+        assert_eq!(paths(&[disk(4)]), ["/data/pods/one"]);
+        assert_eq!(paths(&[disk(6), disk(8)]), ["/data/pods/one", "/hidden"]);
+        assert_eq!(paths(&[disk(7)]), [""; 0]);
     }
 
     #[test]
@@ -464,6 +580,7 @@ mod tests {
     fn damaged_table_is_an_error() {
         for line in [
             "34 1 253:0 / /",
+            "34 1 253:0 / / rw - ext4 /dev/vda",
             "34 x 253:0 / / rw - ext4 /dev/vda rw",
             "34 1 253 / / rw - ext4 /dev/vda rw",
         ] {
@@ -490,6 +607,28 @@ mod tests {
             let mount = top_mount_in(table, Path::new(path)).unwrap().unwrap();
             assert_eq!(mount.propagation, propagation, "{path}");
         }
+    }
+
+    #[test]
+    fn file_system_that_has_stopped_is_recognised() {
+        for (options, expected) in [
+            ("rw,errors=remount-ro", false),
+            ("ro,errors=remount-ro", false),
+            ("rw,errors=remount-ro,emergency_ro", true),
+        ] {
+            let line = format!("1 0 259:2 / /staging rw shared:4 - ext4 /dev/nvme1n1 {options}");
+            let mount = top_mount_in(line.as_bytes(), Path::new("/staging"));
+            let stopped = mount.unwrap().unwrap().stopped_after_error;
+            assert_eq!(stopped, expected, "{line}");
+        }
+    }
+
+    /// Nothing obliges other file systems to write readable text there.
+    #[test]
+    fn strange_options_of_other_file_systems_do_no_harm() {
+        let line = b"1 0 0:1 / /other rw - fuse.strange \xff rw,name=\xff,flag\n";
+        let mount = top_mount_in(line, Path::new("/other")).unwrap().unwrap();
+        assert!(!mount.stopped_after_error);
     }
 
     #[test]

@@ -333,23 +333,28 @@ impl NvmeHost {
         self.sys_root.join("block").join(name)
     }
 
+    /// The directory of a mounted disk. While the kernel removes a disk, this is there for a moment longer than
+    /// [`Self::block_directory`], and as long as it is there, it has all its content.
+    fn directory_of_mounted(&self, device: DeviceNumber) -> PathBuf {
+        self.sys_root.join("dev/block").join(device.to_string())
+    }
+
+    /// Whether a mounted disk still exists and does not belong to this volume.
+    pub(super) fn is_of_others(&self, device: DeviceNumber, volume: VolumeId) -> io::Result<bool> {
+        let directory = self.directory_of_mounted(device);
+        // Asked in this order, a disk that disappears in between is a dead one and not somebody else's.
+        Ok(export_behind(&directory, volume)?.is_none() && directory.try_exists()?)
+    }
+
     fn block_devices_of(&self, volume: VolumeId) -> io::Result<Vec<BlockDevice>> {
-        let expected_id = format!("uuid.{volume}");
         let mut block_devices = Vec::new();
         for name in names_in(&self.sys_root.join("block"))? {
             if !name.starts_with("nvme") {
                 continue;
             }
             let directory = self.block_directory(&name);
-            // `device` is the subsystem of a usable disk, or the controller of a path to it. Both have the name.
-            let Some(export) = read_export(&directory.join("device/subsysnqn"))? else {
-                continue;
-            };
-            let id = read_attribute(&directory.join("wwid"))?;
-            let hidden = read_attribute(&directory.join("hidden"))?;
-            if export.volume == volume
-                && id.as_deref() == Some(&expected_id)
-                && let Some(hidden) = hidden
+            if let Some(export) = export_behind(&directory, volume)?
+                && let Some(hidden) = read_attribute(&directory.join("hidden"))?
             {
                 block_devices.push(BlockDevice {
                     name,
@@ -417,26 +422,22 @@ impl NvmeHost {
         let Some(mount) = mount else {
             return Ok(StagedDisk::NotMounted);
         };
-        let block_device = self
-            .sys_root
-            .join("dev/block")
-            .join(mount.device.to_string());
-        if !block_device.try_exists()? {
+        if let Some(export) = export_behind(&self.directory_of_mounted(mount.device), volume)? {
             return Ok(StagedDisk::Mounted {
-                generation: records.generation_of(volume, mount.device),
-                alive: false,
+                generation: Some(export.generation),
+                alive: self.is_connected(&export)?,
             });
         }
-        let disks = self.disks_of(volume)?;
-        let Some(disk) = disks.iter().find(|disk| disk.device == mount.device) else {
-            return Ok(StagedDisk::Mounted {
+        Ok(if self.is_of_others(mount.device, volume)? {
+            StagedDisk::Mounted {
                 generation: None,
                 alive: true,
-            });
-        };
-        Ok(StagedDisk::Mounted {
-            generation: Some(disk.export.generation),
-            alive: self.is_connected(&disk.export)?,
+            }
+        } else {
+            StagedDisk::Mounted {
+                generation: records.generation_of(volume, mount.device),
+                alive: false,
+            }
         })
     }
 
@@ -676,6 +677,17 @@ fn names_in(directory: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// The export behind the directory of a block device, or `None` if this is not a disk of the volume.
+fn export_behind(directory: &Path, volume: VolumeId) -> io::Result<Option<ExportName>> {
+    // `device` is the subsystem of a usable disk, or the controller of a path to it. Both have the name.
+    let export = read_export(&directory.join("device/subsysnqn"))?;
+    let Some(export) = export.filter(|export| export.volume == volume) else {
+        return Ok(None);
+    };
+    let id = read_attribute(&directory.join("wwid"))?;
+    Ok((id == Some(format!("uuid.{volume}"))).then_some(export))
+}
+
 /// The export that a `subsysnqn` file names, or `None` for the disks and connections of others.
 fn read_export(file: &Path) -> io::Result<Option<ExportName>> {
     Ok(read_attribute(file)?.and_then(|name| name.parse().ok()))
@@ -743,6 +755,7 @@ mod tests {
     use super::*;
     use crate::names::{Generation, InstanceId, host_identity};
     use crate::node::mounts::Propagation;
+    use crate::node::stage_record::StagedVolume;
 
     const INSTANCE: InstanceId =
         InstanceId(Uuid::from_u128(0x0123_4567_89ab_4def_8123_4567_89ab_cdef));
@@ -821,6 +834,7 @@ mod tests {
             device: device(minor),
             options: vec!["rw".to_string()],
             propagation: Propagation::Private,
+            stopped_after_error: false,
         }
     }
 
@@ -828,9 +842,12 @@ mod tests {
     fn records_with_generation_nine() -> (TempDir, StageRecords) {
         let directory = tempfile::tempdir().unwrap();
         let records = StageRecords::open(directory.path()).unwrap();
-        records
-            .store(FIRST_VOLUME, Generation(9), device(2))
-            .unwrap();
+        let staged = StagedVolume {
+            generation: Generation(9),
+            device: device(2),
+            staging: PathBuf::from("/staging"),
+        };
+        records.store(FIRST_VOLUME, &staged).unwrap();
         (directory, records)
     }
 
@@ -1068,12 +1085,42 @@ mod tests {
         }
     }
 
+    /// While the kernel removes a disk, its entry in `block` goes first and that in `dev/block` a moment later.
+    #[test]
+    fn staged_disk_that_is_just_being_removed_is_not_somebody_elses() {
+        let (_directory, records) = records_with_generation_nine();
+        for (recording, name, minor) in [(MULTIPATH, "nvme1n1", 2), (NO_MULTIPATH, "nvme0n1", 0)] {
+            let tree = RecordedTree::new(recording);
+            fs::remove_file(tree.directory.path().join("block").join(name)).unwrap();
+            assert_eq!(tree.host().disks_of(FIRST_VOLUME).unwrap(), []);
+            let connection = tree.host().connections_of(FIRST_VOLUME).unwrap().remove(0);
+            tree.write(
+                &format!("class/nvme/{}/state", connection.controller),
+                "deleting (no IO)\n",
+            );
+            assert_eq!(
+                tree.host()
+                    .staged_disk(FIRST_VOLUME, Some(&mount_of(minor)), &records)
+                    .unwrap(),
+                StagedDisk::Mounted {
+                    generation: Some(Generation(3)),
+                    alive: false
+                },
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn staged_disk_of_somebody_else_has_no_generation() {
         let (_directory, records) = records_with_generation_nine();
         let tree = RecordedTree::new(MULTIPATH);
+        assert!(!tree.host().is_of_others(device(2), FIRST_VOLUME).unwrap());
+        assert!(!tree.host().is_of_others(device(9), FIRST_VOLUME).unwrap());
         // The foreign NVMe disk, and the disk of the other volume.
         for minor in [0, 4] {
+            let is_of_others = tree.host().is_of_others(device(minor), FIRST_VOLUME);
+            assert!(is_of_others.unwrap());
             assert_eq!(
                 tree.host()
                     .staged_disk(FIRST_VOLUME, Some(&mount_of(minor)), &records)

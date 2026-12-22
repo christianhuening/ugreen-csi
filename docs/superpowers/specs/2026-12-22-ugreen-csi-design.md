@@ -265,6 +265,7 @@ path mounted, is that disk alive, and which generation does it have compared wit
 | Living disk, same generation | Leave it alone. No new connection, no file system check |
 | Any disk with a **newer** generation than the call | A late call. Change nothing, return an error |
 | Nothing mounted | Connect and mount as described below. The call can still carry an old generation, whose export is gone. Connecting then fails quickly with "unavailable" |
+| Nothing mounted, but the disk of exactly this generation is still connected, and something else on the node has it mounted, for example a monitoring pod | Use this connection and mount the disk again, without a check |
 | A disk with an **older** generation, even if it still looks alive, or a dead disk while the call has a new generation | Connect and mount as described below |
 | Dead disk, no newer generation yet | Return "unavailable" and wait |
 
@@ -276,7 +277,7 @@ this itself.
 The check uses only `/proc`, `/sys` and a small record on the node. It never touches the mounted file system,
 because that would hang while the NAS is away. The record holds the generation of the staged disk and is written
 before mounting: a dead disk disappears from `/sys` while its file system is still mounted, so its generation can no
-longer be looked up there.
+longer be looked up there. It also holds the staging path, because `node abandon` has to find the mounts of a dead disk.
 
 **Error codes matter.** After "unavailable", Kubernetes assumes that something may be mounted, repeats the call and
 cleans up later. After most other codes it takes the call as finished and may forget a mount that is still there.
@@ -295,7 +296,9 @@ Connecting and mounting:
 4. Set the disk's I/O timeout to 600 seconds and switch discard off. The default is 30 seconds. In a VM test,
    a disk slower than the timeout (there shortened to 4 seconds) left up to three copies of the same write in
    flight at once. With 600 seconds the same stall was only a wait.
-5. Run `e2fsck -p`. If there is no ext4, or errors remain, **stop with a clear message**. Then mount.
+5. Run `e2fsck -p`. If there is no ext4, or errors remain, **stop with a clear message**. Then mount. If the
+   connection was left over and the disk is still mounted somewhere on the node, leave the check out: `e2fsck`
+   refuses such a disk, and one more mount only shows the file system that the kernel already has open.
 
 Host name and host ID are derived from the agent's instance ID and the Kubernetes node name. They survive
 reboots and reinstalls and need no file on the node.
@@ -342,7 +345,9 @@ writes 0 to `enable`, because that would block all volumes during the wait.
 
 The plugin finds the volume's disks through `/sys` by volume ID, not by what is visible at the staging path.
 
-1. Write everything back (`syncfs`) and check the result. A dead disk skips this.
+1. Write everything back (`syncfs`, then `fsync` on the root directory) and check the result. The second call is
+   needed: when ext4 has stopped after an error, Linux 6.12 reports success for `syncfs` although it writes nothing.
+   A dead disk skips this step.
 2. Unmount until nothing is left. After a repair there are several layers.
 3. Open every disk of this volume that still exists exclusively. Only the answer "busy" means that something
    still has the file system mounted, for example a monitoring pod. Then keep the connection and return an
@@ -351,8 +356,27 @@ The plugin finds the volume's disks through `/sys` by volume ID, not by what is 
 4. Delete the connections and wait until they are gone.
 
 Steps 1 and 2 run in a separate process with a time limit, because they hang while the NAS is away. In that
-situation the driver reports an error and retries. It never throws away unwritten data by itself. For the case
-that somebody has to force it, there is a documented command, `ugreen-csi node abandon <volume>`.
+situation the driver reports an error and retries. It never throws away unwritten data by itself.
+
+**ext4 can stop after an error** while the NAS answers normally. It then writes nothing any more, also not what
+applications wrote shortly before, and step 1 can never succeed. The plugin does not unmount such a volume by
+itself. It says what has happened and names the command below. The next mount checks and repairs the file system.
+
+For the cases that somebody has to force, there is a documented command, `ugreen-csi node abandon <volume>`:
+
+1. It lists the volume's connections and mounts on this node and asks for the volume's ID.
+2. After the answer it looks again. If something new is there, for example because the plugin has repaired the
+   volume in the meantime, it changes nothing.
+3. It deletes the connections and then takes the dead mounts away, but not those in the pods' directories. A
+   restarting container would otherwise find an empty directory there.
+
+If it is interrupted, the next run completes the work. For that it reads the plugin's records, so it needs the same
+state directory as the plugin.
+
+### On the node: the end of the plugin
+
+When Kubernetes stops the plugin, work that has begun runs to its end first, also for calls that kubelet has
+already given up. Otherwise a check of a file system could be broken off in the middle.
 
 ## After a NAS restart
 
@@ -412,6 +436,7 @@ Two rules for `ListVolumes`:
 | A node dies | Kubernetes does not move its volumes by itself. After you have confirmed that the node is off, set the `out-of-service` taint. Force-deleting the pod works too, about 6 minutes later. Detaching then cuts the node off, even if it is still running |
 | A cut-off node comes back | Its old name is refused, its queued writes fail, and it drops the disk |
 | A container on the node restarts | It gets the current mount |
+| ext4 on the node stops after an error in the file system | Pods that have the volume can still read it. It is given to no further pod, and unstage fails with a message that names `node abandon`. Before Linux 6.15 the node cannot see this state: a further pod still gets the volume, and unstage reports a general write error |
 | The backing file is missing or has the wrong size | The volume is not exported, with a clear error. The agent never creates a replacement |
 | The NAS volume fills up through other data | Volumes keep their reserved space |
 | The NAS gets a new address | Volumes wait. The NAS needs a fixed address, and the README says so |
@@ -580,6 +605,9 @@ levels 1 to 3 on every change.
   is known: stop the workloads first.
 - Speed and memory use on a Raspberry Pi 4.
 - Whether a node shuts down cleanly while the NAS is away.
+- Whether unstage should give up a file system that has stopped after an error without being asked. Waiting does not
+  bring the missing data to the NAS, but going on by itself could hide that something got lost. Until the owner
+  decides, it needs `node abandon`.
 - The size of the project. Comparable code suggests roughly 4,000 to 6,000 lines plus at least as much for
   tests. That is a guess.
 
@@ -598,3 +626,10 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
 8. `Attach` no longer refuses while a detach has not finished, but finishes the fence first. After a failed detach,
    Kubernetes may call only `Attach`. The volume is still never exported before the end of the fence.
 9. A write error of the NAS's own disk that shows when a volume grows locks the volume like one during the fence.
+10. A disk that something else on the node still has mounted is mounted again without a check. Before, no pod on this
+    node could use the volume until the other mount was gone.
+11. The case that ext4 stops after an error is described, and unstage also calls `fsync`. Without it, a node with
+    Linux 6.12 reported success and lost data in a VM test.
+12. `node abandon` looks again after the confirmation, can be repeated after an interruption, and needs the state
+    directory.
+13. The plugin completes running work before it ends.

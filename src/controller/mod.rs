@@ -4,7 +4,7 @@
 mod agent_client;
 #[cfg(test)]
 mod fake_agent;
-mod requirements;
+pub(crate) mod requirements;
 mod service;
 #[cfg(test)]
 pub(crate) mod test_log;
@@ -41,7 +41,7 @@ pub async fn run(csi_socket: &Path, agent_config: &Path) -> Result<(), Controlle
 }
 
 fn routes(agent: AgentClient) -> Routes {
-    Routes::new(IdentityServer::new(IdentityService))
+    Routes::new(IdentityServer::new(IdentityService::always_ready()))
         .add_service(ControllerServer::new(ControllerService::new(agent)))
 }
 

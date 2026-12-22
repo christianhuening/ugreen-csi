@@ -440,7 +440,8 @@ refused with `FAILED_PRECONDITION` for `SINGLE_NODE_SINGLE_WRITER`.
   wakes up after the move, the late call, detach for the wrong node, and the hanging disk.
 - [ ] `failures-restart`: crash and clean reboot of the NAS with a mounted volume; repair through repeated `NodePublishVolume`; plugin killed at each step of the repair (environment variable `UGREEN_CSI_TEST_STOP_AT`, compiled only with
   feature `test-support`); at no moment is the target path without a mount; two targets; replacement on the same node; unstage before the repair.
-- [ ] `failures-files`: growth in use and without space, 16 MiB, 100 MiB and 200 GiB volumes (sparse test disk), missing, short and unreadable file.
+- [ ] `failures-files`: growth in use and without space, 16 MiB, 100 MiB and 200 GiB volumes (sparse test disk), missing, short and unreadable file. ext4 that has stopped after an error (`trigger_fs_error`) on a node with Linux 6.12: unstage must
+  not report success, and `node abandon` releases the volume. `nix/tests/node.nix` covers the same on the current kernel.
 - [ ] Fix what the tests find, in the task's own commit per defect. Commit.
 
 ---
@@ -453,7 +454,8 @@ refused with `FAILED_PRECONDITION` for `SINGLE_NODE_SINGLE_WRITER`.
 
 Image `ghcr.io/christianhuening/ugreen-csi`: static binary, e2fsprogs, nftables, kmod. Chart values: `storage.address`, `storage.nvmePort`, `agent.port`, `agent.secretName`, `storageClass.{create,name,isDefault,reclaimPolicy=Retain}`,
 `kubeletDirectory`, resources, tolerations. Sidecar settings as in the design: leader election, `--timeout=120s`, `--extra-create-metadata`, attacher reconcile interval 1 minute, `--default-fstype=ext4`; livenessprobe v2.20.1, csi-resizer v2.3.1. `CSIDriver` as in the design.
-RBAC only for the sidecars; our own containers get no service account token. Node pods tolerate all taints and have priority class `system-node-critical`.
+RBAC only for the sidecars; our own containers get no service account token. Node pods tolerate all taints and have priority class `system-node-critical`. The node container sets `UGREEN_CSI_STATE_DIRECTORY` to the directory that it gets as
+`--state-directory`, so that `ugreen-csi node abandon <volume>` works there as documented. Its grace period leaves time for a check of a file system that is already running.
 
 - [ ] `helm lint` and `helm template` with default, IPv6 and non-default kubelet directory pass; the rendered manifests are validated against Kubernetes 1.37 schemas offline; a missing `storage.address` fails with a clear message.
 - [ ] The Compose file starts in the VM of task 3 with Docker and passes `agent status`. Commit.

@@ -21,9 +21,32 @@ use super::nvme::{Disk, NvmeHost, TunedDisk};
 use super::{invalid_data, on_blocking_thread, while_doing};
 use crate::process::{self, Limit, ProcessError};
 
-/// A disk with a healthy ext4, ready to be mounted. Only [`check`] makes one.
+/// A disk with an ext4 that is ready to be mounted. [`check`] makes one, or [`CheckedDisk::already_mounted`].
 #[derive(Debug)]
-pub struct CheckedDisk(pub(super) TunedDisk);
+pub struct CheckedDisk {
+    pub(super) tuned: TunedDisk,
+    pub(super) is_already_mounted: bool,
+}
+
+impl CheckedDisk {
+    /// For a disk that [`NvmeHost::disk_use`] has found busy: its file system is still mounted on this node. One more
+    /// mount shows the same file system, so there is nothing to check, and `e2fsck` would refuse the disk.
+    ///
+    /// If something other than a mount uses the disk, the kernel refuses to mount it.
+    pub fn already_mounted(tuned: TunedDisk) -> Self {
+        Self {
+            tuned,
+            is_already_mounted: true,
+        }
+    }
+
+    pub(super) fn not_mounted(tuned: TunedDisk) -> Self {
+        Self {
+            tuned,
+            is_already_mounted: false,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum CheckResult {
@@ -69,7 +92,7 @@ pub async fn check(disk: TunedDisk) -> Result<CheckResult, CheckError> {
     let output = process::run("e2fsck", &arguments, Limit::None).await?;
     match output.status.code() {
         // No errors, or all of them corrected.
-        Some(0 | 1) => Ok(CheckResult::Checked(CheckedDisk(disk))),
+        Some(0 | 1) => Ok(CheckResult::Checked(CheckedDisk::not_mounted(disk))),
         // The rest is a sum. 4 stands for errors that are left.
         Some(code) if code & 4 != 0 => Ok(CheckResult::Damaged(report_of(&output))),
         // 2 asks for a restart of the machine; the manual does not say that it is harmless for a disk that is not
@@ -370,8 +393,14 @@ fn change_one(entry: BorrowedFd<'_>, permissions: Mode, group: Gid) -> io::Resul
 /// waits for it and gets its error.
 ///
 /// The kernel reports lost data only once: after an error, the next call can succeed although data is missing.
+/// [`forget_sync`] is for the time when another file system is mounted at `path`.
 pub async fn sync(path: &Path, limit: Duration) -> Result<(), HelperError> {
     helper::run(Task::Sync, path, limit).await.map(drop)
+}
+
+/// Makes sure that the next [`sync`] of `path` does not get the error of the file system that was there before.
+pub(super) fn forget_sync(path: &Path) {
+    helper::forget(Task::Sync, path);
 }
 
 /// The part of [`sync`] that runs in a process of its own.
@@ -385,7 +414,12 @@ pub(super) fn sync_here(path: &Path) -> io::Result<()> {
     };
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     rustix::fs::open(&mount.mount_point, flags, Mode::empty())
-        .and_then(rustix::fs::syncfs)
+        .and_then(|root| {
+            rustix::fs::syncfs(&root)?;
+            // When ext4 has stopped after an error, kernels before 6.15 write nothing any more and yet report
+            // success. This second question they answer with an error.
+            rustix::fs::fsync(&root)
+        })
         .map_err(while_doing(action))
 }
 

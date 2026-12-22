@@ -8,7 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -62,8 +62,12 @@ type Work = Arc<tokio::sync::Mutex<Option<JoinHandle<Outcome>>>>;
 
 static ALL_WORK: LazyLock<Mutex<HashMap<(Task, PathBuf), Work>>> = LazyLock::new(Mutex::default);
 
+fn all_work() -> MutexGuard<'static, HashMap<(Task, PathBuf), Work>> {
+    ALL_WORK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn work_on(task: Task, path: &Path) -> Work {
-    let mut all_work = ALL_WORK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut all_work = all_work();
     // Forget what has neither a process nor a caller any more.
     all_work.retain(|_, work| Arc::get_mut(work).is_none_or(|work| work.get_mut().is_some()));
     all_work
@@ -83,6 +87,12 @@ pub(super) async fn run(task: Task, path: &Path, limit: Duration) -> Outcome {
         path.as_os_str(),
     ];
     run_program(OWN_PROGRAM, &arguments, task, path, limit).await
+}
+
+/// For a path that stands for something else from now on: the next call neither waits for the earlier work nor gets
+/// its error. A process that is still running goes on.
+pub(super) fn forget(task: Task, path: &Path) {
+    all_work().remove(&(task, path.to_path_buf()));
 }
 
 async fn run_program(
@@ -225,6 +235,18 @@ mod tests {
         assert!(error.to_string().contains("disk lost"), "{error}");
         assert_eq!(number_of_starts(directory.path()), 1);
         run_script(directory.path(), "true", LONG).await.unwrap();
+    }
+
+    /// As when a new disk is mounted at the path of a dead one.
+    #[tokio::test]
+    async fn forgotten_work_does_not_reach_the_next_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let end = "echo 'disk lost' >&2; exit 1";
+        run_script(directory.path(), end, SHORT).await.unwrap_err();
+        forget(Task::Sync, directory.path());
+        fs::write(directory.path().join("released"), "").unwrap();
+        run_script(directory.path(), "true", LONG).await.unwrap();
+        assert_eq!(number_of_starts(directory.path()), 2);
     }
 
     /// As when kubelet cancels a request, once or several times.

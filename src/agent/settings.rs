@@ -2,12 +2,14 @@
 
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, de};
 use thiserror::Error;
+
+use crate::nft::ipv4_written_as_ipv6;
 
 /// The name of the settings file in the volume directory.
 pub const SETTINGS_FILE: &str = "agent.toml";
@@ -177,23 +179,6 @@ fn parse_address_or_network(text: &str) -> Option<IpNet> {
     match text.parse::<IpAddr>() {
         Ok(address) => Some(address.into()),
         Err(_) => text.parse().ok(),
-    }
-}
-
-/// The IPv4 address in `::ffff:192.0.2.11` or in the outdated form `::192.0.2.11`.
-///
-/// No machine in a network has such an address, so firewall rules with it would protect nothing and let nobody
-/// in. Besides, nft may list the outdated form differently from how Rust writes it, and then
-/// `nft::is_applied` never recognises the table.
-fn ipv4_written_as_ipv6(address: IpAddr) -> Option<Ipv4Addr> {
-    match address {
-        IpAddr::V4(_) => None,
-        IpAddr::V6(address) => address.to_ipv4_mapped().or_else(|| {
-            // `::`, `::1` and the other very small numbers are ordinary IPv6 addresses.
-            address
-                .to_ipv4()
-                .filter(|ipv4_address| u32::from(*ipv4_address) > 0xffff)
-        }),
     }
 }
 
