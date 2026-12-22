@@ -252,6 +252,15 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_nqn_is_written_as_always() {
+        // An updated agent must recognise the placeholder that the old one left in the kernel.
+        assert_eq!(
+            placeholder_nqn(INSTANCE),
+            "nqn.2026-12.de.huenix.ugreen-csi:01234567-89ab-4def-8123-456789abcdef:placeholder"
+        );
+    }
+
+    #[test]
     fn export_name_fits_223_bytes() {
         let longest_name = ExportName {
             generation: Generation(u64::MAX),
