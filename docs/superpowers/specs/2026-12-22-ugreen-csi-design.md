@@ -1,6 +1,6 @@
 # ugreen-csi: block volumes from a UGREEN NAS for Kubernetes
 
-Date: 2026-12-22. Status: **draft, waiting for approval**. No code exists yet.
+Date: 2026-12-22. Status: **approved by the owner on 2026-12-22**.
 
 Unofficial project. Not affiliated with, sponsored or endorsed by UGREEN.
 
