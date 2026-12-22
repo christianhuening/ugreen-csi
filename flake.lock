@@ -1,0 +1,44 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-nas-kernel": {
+      "locked": {
+        "lastModified": 1772631880,
+        "narHash": "sha256-rvnqGYScpqRO75fCK2SSlzekKDYhZv2wjktx73rmOgg=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ae8adccbf558001671fa0c53aa4d7f1d1316cc93",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ae8adccbf558001671fa0c53aa4d7f1d1316cc93",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-nas-kernel": "nixpkgs-nas-kernel"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

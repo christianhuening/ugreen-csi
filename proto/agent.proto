@@ -1,0 +1,145 @@
+syntax = "proto3";
+
+// The interface of the agent on the NAS. Every call can be repeated safely.
+package ugreencsi.agent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// For the controller, over mutual TLS.
+service Agent {
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  rpc CreateVolume(CreateVolumeRequest) returns (Volume);
+  rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
+  rpc ExpandVolume(ExpandVolumeRequest) returns (Volume);
+  rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
+  rpc Attach(AttachRequest) returns (Attachment);
+  rpc Detach(DetachRequest) returns (DetachResponse);
+}
+
+// For the owner's commands inside the agent's container. Served on a unix socket only.
+service AgentAdmin {
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
+  rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
+  rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
+}
+
+message GetInfoRequest {}
+
+message GetInfoResponse {
+  string agent_version = 1;
+  string instance_id = 2;
+}
+
+message CreateVolumeRequest {
+  // The name that Kubernetes chose. The volume ID is derived from it.
+  string name = 1;
+  uint64 size_bytes = 2;
+  // The PersistentVolumeClaim, shown to the owner. Empty if unknown.
+  string claim_namespace = 3;
+  string claim_name = 4;
+}
+
+message DeleteVolumeRequest {
+  string volume_id = 1;
+}
+
+message DeleteVolumeResponse {}
+
+message ExpandVolumeRequest {
+  string volume_id = 1;
+  uint64 size_bytes = 2;
+}
+
+message ListVolumesRequest {}
+
+message ListVolumesResponse {
+  repeated Volume volumes = 1;
+}
+
+message AttachRequest {
+  string volume_id = 1;
+  string node_name = 2;
+}
+
+message DetachRequest {
+  string volume_id = 1;
+  // Empty means: from whichever node holds the volume.
+  string node_name = 2;
+}
+
+message DetachResponse {}
+
+message DetachVolumeRequest {
+  string volume_id = 1;
+}
+
+message DetachVolumeResponse {}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  string agent_version = 1;
+  string instance_id = 2;
+  repeated Check checks = 3;
+  // Size and free space of the NAS volume that holds the volume directory.
+  uint64 total_bytes = 4;
+  uint64 free_bytes = 5;
+}
+
+// One of the agent's checks of the NAS, such as the kernel module or the firewall table.
+message Check {
+  string name = 1;
+  bool passed = 2;
+  // What was found, and if the check failed, what is missing.
+  string message = 3;
+}
+
+enum VolumeState {
+  // The volume's record cannot be read. Volume.error says why.
+  VOLUME_STATE_UNSPECIFIED = 0;
+  VOLUME_STATE_DETACHED = 1;
+  VOLUME_STATE_ATTACHING = 2;
+  VOLUME_STATE_ATTACHED = 3;
+  VOLUME_STATE_DETACHING = 4;
+  VOLUME_STATE_DELETING = 5;
+}
+
+message Volume {
+  string volume_id = 1;
+  string name = 2;
+  uint64 size_bytes = 3;
+  string claim_namespace = 4;
+  string claim_name = 5;
+  google.protobuf.Timestamp created_at = 6;
+  VolumeState state = 7;
+  // The node of the current attachment, also while it is attaching or detaching.
+  string attached_node = 8;
+  // The node that CSI ListVolumes publishes. Empty until Attach was answered three times for the
+  // current generation, so that Kubernetes asks again if an answer got lost.
+  string reported_node = 9;
+  // The node that held the volume when the agent itself detached it, for example after a NAS restart.
+  string interrupted_node = 10;
+  // What is wrong with the volume. Empty if nothing is.
+  string error = 11;
+}
+
+message Attachment {
+  // Goes up by one with every attachment of the volume.
+  uint64 generation = 1;
+  // How the node reaches the volume. Everything that belongs to one transport stays inside its entry.
+  oneof transport {
+    NvmeTcp nvme_tcp = 2;
+  }
+}
+
+message NvmeTcp {
+  string address = 1;
+  uint32 port = 2;
+  string subsystem_nqn = 3;
+  // Identifies the disk on the node. Same value as the volume ID.
+  string volume_uuid = 4;
+  // The identity with which the node has to connect.
+  string host_nqn = 5;
+  string host_id = 6;
+}
