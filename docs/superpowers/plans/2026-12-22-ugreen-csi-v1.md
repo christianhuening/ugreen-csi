@@ -32,7 +32,7 @@ behaviour; this plan decides files, names and tests.
 - A record reaches the disk (write, fsync, rename, fsync of the directory) before the step it announces.
 - The node plugin never formats. The agent never writes 0 to a namespace's `enable`.
 - Work on branch `v1`. Commit after every task step that leaves the tests green. Commit messages end with
-  `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`.
+  `Co-Authored-By: <the model that wrote the commit> <noreply@anthropic.com>`.
 - VM tests are run with `scripts/vm-test <name>`, never with `nix build` or `nix flake check`, and without changing system settings.
 - No command searches the whole file system. A single VM test finishes in a few minutes; long suites are split so that
   they can run side by side.
