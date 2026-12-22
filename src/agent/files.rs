@@ -5,6 +5,7 @@
 //! <root>/spare                                   space for records on a full NAS volume
 //! <root>/volumes/<volume id>/data.img            the disk
 //! <root>/volumes/<volume id>/volume.json         its record
+//! <root>/volumes/<volume id>/write-back-failed   only after a write error, see below
 //! <root>/volumes/.creating-<volume id>/          a volume that is not finished yet
 //! <root>/volumes/.deleting-<volume id>/          a volume that is no longer there
 //! ```
@@ -14,6 +15,13 @@
 //! Every change of a volume's state writes a new record, and so needs a free block. If other data has taken all
 //! of them, the agent gives back a part of its spare file, stores the record, and reserves the part again.
 //! Otherwise no volume could be attached, detached or deleted until somebody frees space.
+//!
+//! # When the NAS cannot write to its disk
+//!
+//! The fence writes a volume's file back to the disk, and so does every growth. If that fails, writes of the node may
+//! be lost, and Linux says so only once. So whoever learns it leaves the empty file `write-back-failed` beside the
+//! data. The volume is not attached again before the owner has accepted the loss with
+//! [`VolumeFiles::accept_write_loss`].
 //!
 //! # Calling this from async code
 //!
@@ -31,27 +39,29 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use rustix::fs::{FallocateFlags, Mode, OFlags};
+use rustix::fs::{Advice, FallocateFlags, Mode, OFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
 use super::record::{self, FormatVersion, RecordError, VolumeRecord};
+use super::step_hook::StepHook;
 use crate::names::{InstanceId, VolumeId};
 use crate::process::{self, Limit, ProcessError};
+use crate::volume_size::rounded_size;
 
 const MARKER_FILE: &str = "marker.json";
 const MARKER_FORMAT_VERSION: u32 = 1;
 const SPARE_FILE: &str = "spare";
 const VOLUMES_DIRECTORY: &str = "volumes";
 const DATA_FILE: &str = "data.img";
+const WRITE_BACK_FAILED_FILE: &str = "write-back-failed";
 const CREATING_PREFIX: &str = ".creating-";
 const DELETING_PREFIX: &str = ".deleting-";
 
 const MEBIBYTE: u64 = 1 << 20;
 const GIBIBYTE: u64 = 1 << 30;
-const SMALLEST_VOLUME: u64 = 16 * MEBIBYTE;
 const SPARE_BYTES: u64 = MEBIBYTE;
 /// How much of the spare file is given back for one record, which needs a single block. Not all of the spare: a
 /// program that keeps writing takes whatever is free. On ext4 beside such a program, the spare lasted for one
@@ -60,14 +70,6 @@ const SPARE_PART_BYTES: u64 = SPARE_BYTES / 16;
 /// With less than this, the spare file counts as missing. So the owner learns early that other data is using it
 /// up, but not because of the few blocks that a full ext4 can cost.
 const SPARE_ENOUGH_BYTES: u64 = SPARE_BYTES / 4 * 3;
-
-/// The size that a volume gets for a requested size: whole MiB, at least 16 MiB. `None` if no number can
-/// hold it.
-pub fn rounded_size(requested_bytes: u64) -> Option<u64> {
-    requested_bytes
-        .max(SMALLEST_VOLUME)
-        .checked_next_multiple_of(MEBIBYTE)
-}
 
 /// The content of the marker file. Without it, this is not the agent's directory.
 #[derive(Serialize, Deserialize)]
@@ -132,6 +134,11 @@ pub enum FilesError {
     /// Nobody knows whether the volume exists. The caller has to load its volumes again.
     #[error("the file system of {} takes no changes any more: {source}", .path.display())]
     StateUnknown { path: PathBuf, source: io::Error },
+    /// The NAS could not write a volume to its disk, so writes of the node may be lost. The next try can succeed
+    /// although they are, so the call that has failed leaves a note. That may have failed as well, and the caller has
+    /// to make sure of the note before it tries again.
+    #[error("cannot write {} back to the disk, so its last writes may be lost: {source}", .path.display())]
+    NotWrittenBack { path: PathBuf, source: io::Error },
     #[error("cannot remove everything that interrupted calls have left: {}", joined(.0))]
     LeftoversRemain(Vec<FilesError>),
     #[error(transparent)]
@@ -189,11 +196,14 @@ pub struct VolumeFiles {
     /// A field so that tests can lower it.
     pub(crate) margin: FreeSpaceMargin,
     /// Reserves a range of a file without changing its size. A field so that tests can let it fail.
-    reserve: ReserveSpace,
+    pub(super) reserve: ReserveSpace,
     /// Puts the names in a directory safely on disk. A field so that tests can let it fail.
-    sync_directory: fn(&Path) -> io::Result<()>,
+    pub(super) sync_directory: fn(&Path) -> io::Result<()>,
+    /// Puts the content of a data file safely on disk. A field so that tests can let it fail.
+    pub(super) sync_data: fn(&File) -> io::Result<()>,
     /// Replaces the record in a volume's directory. A field so that tests can let it fail.
-    store_record: fn(&Path, &VolumeRecord) -> io::Result<()>,
+    pub(super) store_record: fn(&Path, &VolumeRecord) -> io::Result<()>,
+    pub(super) steps: StepHook,
     /// Held from the look at the free space until the space is reserved. Otherwise two volumes could count
     /// on the same free space.
     space: Mutex<()>,
@@ -220,7 +230,9 @@ impl VolumeFiles {
             margin: FreeSpaceMargin::STANDARD,
             reserve,
             sync_directory: |directory| File::open(directory)?.sync_all(),
+            sync_data: File::sync_all,
             store_record: record::store,
+            steps: StepHook::default(),
             space: Mutex::new(()),
             spare: Mutex::new(()),
         };
@@ -285,12 +297,17 @@ impl VolumeFiles {
     /// on before another call has succeeded.
     pub fn store(&self, record: &VolumeRecord) -> Result<(), FilesError> {
         let directory = self.volume_directory(record.id);
-        let mut stored = (self.store_record)(&directory, record);
+        let store = || {
+            self.steps.around("store the record", || {
+                (self.store_record)(&directory, record)
+            })
+        };
+        let mut stored = store();
         // Until the spare file is complete again. Whoever needs it at the same time waits for that.
         let spare = self.lock_spare();
         if stored.as_ref().is_err_and(is_lack_of_space) {
             self.give_back_part_of_spare(&spare);
-            stored = (self.store_record)(&directory, record);
+            stored = store();
         }
         // The record matters more. The next change tries it again.
         self.fill_spare(&spare).ok();
@@ -344,7 +361,7 @@ impl VolumeFiles {
     ///
     /// `record` changes only after the change is stored. If there is not enough space, the volume keeps its old
     /// size. After any other error `record.growing_to` may be left, and the growth is finished or undone by the
-    /// next call of this or of [`Self::finish_or_undo_growth`].
+    /// next call of this or of [`Self::finish_or_undo_growth`]. Look out for [`FilesError::NotWrittenBack`].
     pub fn grow(&self, record: &mut VolumeRecord, new_size: u64) -> Result<(), FilesError> {
         self.finish_or_undo_growth(record)?;
         // Before the size is set. It would make a damaged file look healthy.
@@ -367,8 +384,15 @@ impl VolumeFiles {
         self.require_space(added_bytes)?;
         self.store_size(record, old_size, Some(new_size))?;
         let grown = self
-            .reserve_range(&data_file, &data_path, old_size, added_bytes)
-            .and_then(|()| set_size(&data_file, &data_path, new_size));
+            .steps
+            .around("reserve more space", || {
+                self.reserve_range(&data_file, &data_path, old_size, added_bytes)
+            })
+            .and_then(|()| {
+                self.steps.around("set the new size", || {
+                    set_size(&data_file, &data_path, new_size)
+                })
+            });
         drop(space);
         // The file has its new size only if all of its space is reserved. So this finishes a growth that
         // worked and undoes one that failed.
@@ -376,7 +400,8 @@ impl VolumeFiles {
         grown
     }
 
-    /// Ends a growth that was interrupted. Does nothing if there is none.
+    /// Ends a growth that was interrupted. Does nothing if there is none. This also writes back what the node has
+    /// written, so look out for [`FilesError::NotWrittenBack`].
     pub fn finish_or_undo_growth(&self, record: &mut VolumeRecord) -> Result<(), FilesError> {
         let Some(new_size) = record.growing_to else {
             return Ok(());
@@ -385,13 +410,20 @@ impl VolumeFiles {
         let (data_file, found_bytes) = self.open_data_file(record.id)?;
         if found_bytes == record.size_bytes {
             // Frees what is reserved behind the end of the file, although its size stays the same.
-            set_size(&data_file, &data_path, record.size_bytes)?;
+            self.steps.around("undo the growth", || {
+                set_size(&data_file, &data_path, record.size_bytes)
+            })?;
         } else if found_bytes != new_size {
             return Err(wrong_size(data_path, record, found_bytes));
         }
-        data_file
-            .sync_all()
-            .map_err(system_error("sync", &data_path))?;
+        (self.sync_data)(&data_file).map_err(|source| {
+            // If this fails, the caller tries it once more. The first error is the one that matters.
+            self.note_failed_write_back(record.id).ok();
+            FilesError::NotWrittenBack {
+                path: data_path,
+                source,
+            }
+        })?;
         self.store_size(record, found_bytes, None)
     }
 
@@ -402,7 +434,9 @@ impl VolumeFiles {
     }
 
     /// Deletes a volume with its data. The caller has made sure that it may go, and has stored
-    /// `VolumeState::Deleting`. Succeeds if there is no such volume. After an error it has to be repeated.
+    /// `VolumeState::Deleting`. After an error it has to be repeated.
+    ///
+    /// If there is no such volume, this is the same as [`Self::finish_deletion`].
     ///
     /// Refuses a volume whose directory or data file is a link, because its data would stay for ever.
     pub fn delete(&self, id: VolumeId) -> Result<(), FilesError> {
@@ -412,28 +446,92 @@ impl VolumeFiles {
         Ok(())
     }
 
-    fn remove_volume(&self, id: VolumeId) -> Result<(), FilesError> {
-        let unfinished = self.unfinished_directory(DELETING_PREFIX, id);
-        // What an earlier deletion under the same ID has left.
-        remove_directory(&unfinished)?;
-        let directory = self.volume_directory(id);
-        if !exists(&directory)? {
-            // While the directory of all volumes is away, for example because somebody moved it, this volume
-            // may still exist.
-            return require_readable(&self.volumes_directory);
+    /// For a volume that is no longer there. Succeeds only when that is safely on disk, and nothing is left of it.
+    /// After a deletion that has failed half way, the volume could otherwise come back when the NAS restarts.
+    pub fn finish_deletion(&self, id: VolumeId) -> Result<(), FilesError> {
+        if exists(&self.volume_directory(id))? {
+            return Err(FilesError::VolumeExists(id));
         }
+        // Also fails while the directory of all volumes is away, for example because somebody moved it. Then this
+        // volume may still exist.
+        (self.sync_directory)(&self.volumes_directory)
+            .map_err(system_error("sync", &self.volumes_directory))?;
+        self.remove_renamed(id)
+    }
+
+    /// Whether [`Self::delete`] would accept what is in the volume's directory. Ask before storing
+    /// `VolumeState::Deleting`, from which there is no way back.
+    pub fn check_deletable(&self, id: VolumeId) -> Result<(), FilesError> {
         match self.open_data_file(id) {
             Ok(_)
             | Err(FilesError::DataFile {
                 problem: DataFileProblem::Missing,
                 ..
-            }) => {}
+            }) => Ok(()),
             // Of a link, only the link would go.
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         }
+    }
+
+    /// Whether the NAS has failed to write the volume back to its disk, and nobody has accepted that yet.
+    pub fn write_back_has_failed(&self, id: VolumeId) -> Result<bool, FilesError> {
+        exists(&self.volume_directory(id).join(WRITE_BACK_FAILED_FILE))
+    }
+
+    /// Makes sure that the note about a failed write-back is there. Whoever has learned of the error has tried it
+    /// already, but that can fail too.
+    pub(super) fn note_failed_write_back(&self, id: VolumeId) -> Result<(), FilesError> {
+        let directory = self.volume_directory(id);
+        self.steps
+            .around("note the write error", || {
+                note_failed_write_back(&self.data_path(id))
+            })
+            .map_err(system_error("note a write error in", &directory))
+    }
+
+    /// Takes the volume as it is on the disk, after the NAS has failed to write it back. The volume is not
+    /// attached.
+    ///
+    /// Writes back what is still waiting. If that fails again, the volume stays locked.
+    pub fn accept_write_loss(&self, id: VolumeId) -> Result<(), FilesError> {
+        let data_path = self.data_path(id);
+        let (data_file, _) = self.open_data_file(id)?;
+        (self.sync_data)(&data_file).map_err(system_error("sync", &data_path))?;
+        // Linux keeps what it could not write in memory, as if it had been written. Without this, everybody would
+        // see the lost data until the next restart, and not what is on the disk.
+        rustix::fs::fadvise(&data_file, 0, None, Advice::DontNeed)
+            .map_err(io::Error::from)
+            .map_err(system_error("drop the cached content of", &data_path))?;
+
+        let directory = self.volume_directory(id);
+        let note_path = directory.join(WRITE_BACK_FAILED_FILE);
+        self.steps
+            .around("remove the note", || match fs::remove_file(&note_path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                Ok(()) | Err(_) => (self.sync_directory)(&directory),
+            })
+            .map_err(system_error("remove", &note_path))
+    }
+
+    fn remove_volume(&self, id: VolumeId) -> Result<(), FilesError> {
+        let directory = self.volume_directory(id);
+        if !exists(&directory)? {
+            return self.finish_deletion(id);
+        }
+        let unfinished = self.unfinished_directory(DELETING_PREFIX, id);
+        // What an earlier deletion under the same ID has left.
+        remove_directory(&unfinished)?;
+        self.check_deletable(id)?;
         // In one step, so that an interruption never leaves half a volume.
         self.rename_durably(&directory, &unfinished)?;
-        remove_directory(&unfinished)
+        self.remove_renamed(id)
+    }
+
+    /// The last step of a deletion. The rename has to be safely on disk, or a volume without data could come back.
+    fn remove_renamed(&self, id: VolumeId) -> Result<(), FilesError> {
+        let unfinished = self.unfinished_directory(DELETING_PREFIX, id);
+        self.steps
+            .around("remove the files", || remove_directory(&unfinished))
     }
 
     /// How many bytes volumes may still take: the free space without the part that has to stay free.
@@ -491,20 +589,25 @@ impl VolumeFiles {
         self.reserve_range(&data_file, &data_path, 0, record.size_bytes)?;
         drop(space);
 
-        format(&data_path, record.id)?;
+        self.steps
+            .around("format", || format(&data_path, record.id))?;
         // Where a file system cannot write zeros by itself, for example tmpfs, mkfs.ext4 gives space back.
         self.reserve_range(&data_file, &data_path, 0, record.size_bytes)?;
         data_file
             .sync_all()
             .map_err(system_error("sync", &data_path))?;
         // Also syncs the directory, and with it the entry of the data file.
-        record::store(directory, record).map_err(store_error(directory))
+        self.steps
+            .around("store the record", || record::store(directory, record))
+            .map_err(store_error(directory))
     }
 
     /// Renames a directory among the volumes. Afterwards the new name is safely on disk. After an error the
     /// directory has its old name, except after [`FilesError::StateUnknown`].
     fn rename_durably(&self, old_path: &Path, new_path: &Path) -> Result<(), FilesError> {
-        fs::rename(old_path, new_path).map_err(system_error("rename", old_path))?;
+        self.steps
+            .around("rename the directory", || fs::rename(old_path, new_path))
+            .map_err(system_error("rename", old_path))?;
         (self.sync_directory)(&self.volumes_directory).map_err(|source| {
             let path = self.volumes_directory.clone();
             match fs::rename(new_path, old_path) {
@@ -522,7 +625,9 @@ impl VolumeFiles {
         self.volumes_directory.join(format!("{prefix}{id}"))
     }
 
-    fn data_path(&self, id: VolumeId) -> PathBuf {
+    /// Where the volume's data file belongs, whatever is there. The fence needs no more. For everything else,
+    /// [`Self::verify`] returns it.
+    pub(super) fn data_path(&self, id: VolumeId) -> PathBuf {
         self.volume_directory(id).join(DATA_FILE)
     }
 
@@ -685,6 +790,23 @@ impl VolumeFiles {
         self.store(&changed)?;
         *record = changed;
         Ok(())
+    }
+}
+
+/// Leaves the note beside a volume's data file that the NAS could not write it back, safely on disk. Works also in
+/// a process that knows nothing but the file, and changes nothing if the note is there.
+pub(super) fn note_failed_write_back(data_path: &Path) -> io::Result<()> {
+    let note_path = data_path.with_file_name(WRITE_BACK_FAILED_FILE);
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&note_path)?
+        .sync_all()?;
+    match note_path.parent() {
+        Some(directory) => File::open(directory)?.sync_all(),
+        None => Ok(()),
     }
 }
 
@@ -1148,20 +1270,6 @@ mod tests {
             .unwrap_or_else(|| panic!("dumpe2fs does not print {name:?}"))
             .trim()
             .to_string()
-    }
-
-    #[test]
-    fn sizes_are_rounded_up_to_whole_mebibytes() {
-        for (requested, rounded) in [
-            (0, Some(16 * MEBIBYTE)),
-            (16 * MEBIBYTE, Some(16 * MEBIBYTE)),
-            (16 * MEBIBYTE + 1, Some(17 * MEBIBYTE)),
-            (GIBIBYTE, Some(GIBIBYTE)),
-            (1_000_000_000, Some(954 * MEBIBYTE)),
-            (u64::MAX, None),
-        ] {
-            assert_eq!(rounded_size(requested), rounded, "{requested}");
-        }
     }
 
     #[test]
@@ -2082,7 +2190,12 @@ mod tests {
                 "restore_reservation",
                 agent.files.restore_reservation(record.id),
             ),
+            ("check_deletable", agent.files.check_deletable(record.id)),
             ("delete", agent.files.delete(record.id)),
+            (
+                "accept_write_loss",
+                agent.files.accept_write_loss(record.id),
+            ),
         ] {
             assert!(
                 matches!(
@@ -2329,15 +2442,19 @@ mod tests {
         let stored = agent.stored();
 
         let assert_refused = || {
-            let error = agent.files.delete(record.id).unwrap_err();
-            assert!(
-                matches!(
-                    &error,
-                    FilesError::DataFile { path, problem: DataFileProblem::NotRegular }
-                        if *path == data_path
-                ),
-                "{error}"
-            );
+            for error in [
+                agent.files.check_deletable(record.id).unwrap_err(),
+                agent.files.delete(record.id).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(
+                        &error,
+                        FilesError::DataFile { path, problem: DataFileProblem::NotRegular }
+                            if *path == data_path
+                    ),
+                    "{error}"
+                );
+            }
             assert_eq!(fs::read_link(&data_path).unwrap(), elsewhere);
             assert_eq!(entries(&agent.volume_directory(record.id)), volume_entries);
             assert_eq!(agent.stored(), stored);
@@ -2361,8 +2478,63 @@ mod tests {
         let agent = TestAgent::new();
         let record = agent.created("pvc-1", 16 * MEBIBYTE);
         fs::remove_file(agent.data_path(record.id)).unwrap();
+        agent.files.check_deletable(record.id).unwrap();
         agent.files.delete(record.id).unwrap();
         assert_eq!(entries(&agent.volumes_directory()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn note_about_a_write_error_stays_until_the_file_is_written_back() {
+        let mut agent = TestAgent::new();
+        let record = agent.created("pvc-1", 16 * MEBIBYTE);
+        let note_path = agent.volume_directory(record.id).join("write-back-failed");
+        assert!(!agent.files.write_back_has_failed(record.id).unwrap());
+        for _ in 0..2 {
+            agent.files.note_failed_write_back(record.id).unwrap();
+            assert!(agent.files.write_back_has_failed(record.id).unwrap());
+            assert_eq!(mode(&note_path), 0o600);
+        }
+
+        let working_sync = agent.files.sync_data;
+        agent.files.sync_data = |_| Err(Errno::IO.into());
+        agent.files.accept_write_loss(record.id).unwrap_err();
+        assert!(note_path.exists());
+        agent.files.sync_data = working_sync;
+
+        for _ in 0..2 {
+            agent.files.accept_write_loss(record.id).unwrap();
+            assert!(!agent.files.write_back_has_failed(record.id).unwrap());
+        }
+        agent.files.verify(&record).unwrap();
+
+        // Nobody has to accept anything before deleting.
+        agent.files.note_failed_write_back(record.id).unwrap();
+        agent.files.delete(record.id).unwrap();
+        assert_eq!(entries(&agent.volumes_directory()), Vec::<String>::new());
+    }
+
+    /// The error is injected. Linux reports it once, and here only the growth learns of it.
+    #[test]
+    fn failed_sync_of_a_growth_leaves_the_note() {
+        let mut agent = TestAgent::new();
+        let mut record = agent.created("pvc-1", 16 * MEBIBYTE);
+        let working_sync = agent.files.sync_data;
+        agent.files.sync_data = |_| Err(Errno::IO.into());
+        let error = agent.files.grow(&mut record, 20 * MEBIBYTE).unwrap_err();
+        assert!(
+            matches!(error, FilesError::NotWrittenBack { .. }),
+            "{error}"
+        );
+        assert!(agent.files.write_back_has_failed(record.id).unwrap());
+
+        // The note outlives the growth, which can be finished.
+        agent.files.sync_data = working_sync;
+        agent.files.finish_or_undo_growth(&mut record).unwrap();
+        assert_eq!(
+            (record.size_bytes, record.growing_to),
+            (20 * MEBIBYTE, None)
+        );
+        assert!(agent.files.write_back_has_failed(record.id).unwrap());
     }
 
     /// Otherwise a volume that still exists would be forgotten.
@@ -2392,6 +2564,25 @@ mod tests {
         agent.files.delete(id).unwrap_err();
         agent.files.verify(&record).unwrap();
         assert_eq!(agent.stored(), [record]);
+
+        agent.files.sync_directory = working_sync;
+        agent.files.delete(id).unwrap();
+        assert_eq!(entries(&agent.volumes_directory()), Vec::<String>::new());
+    }
+
+    /// The old name may still be on the disk, so the data must not be removed before that is certain.
+    #[test]
+    fn deletion_that_was_never_synced_is_synced_before_it_counts() {
+        let mut agent = TestAgent::new();
+        let id = agent.created("pvc-1", 16 * MEBIBYTE).id;
+        let working_sync = agent.files.sync_directory;
+        let leftover = agent.volumes_directory().join(format!(".deleting-{id}"));
+        fs::rename(agent.volume_directory(id), &leftover).unwrap();
+
+        agent.files.sync_directory = failing_sync;
+        let error = agent.files.delete(id).unwrap_err();
+        assert!(matches!(error, FilesError::System { .. }), "{error}");
+        assert!(leftover.join("data.img").exists());
 
         agent.files.sync_directory = working_sync;
         agent.files.delete(id).unwrap();

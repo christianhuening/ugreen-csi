@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use super::files;
 use crate::names::{ExportName, HostIdentity};
 
 #[cfg(any(test, feature = "test-support"))]
-pub use fake::{FakeTarget, Interruption};
+pub use fake::{FakeFencer, FakeTarget, Interruption, WriteBackFailure};
 
 /// One volume for one node, for one attachment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,8 +107,10 @@ pub trait Target: Send + Sync + 'static {
     ///
     /// [`TargetError::NotWrittenBack`] means that the node is cut off, but that this step has failed: the last
     /// writes may be lost. **Do not expect to see it twice.** Linux forgets such an error as soon as it has
-    /// reported it, so the next call can succeed although the writes are still lost. A caller that has to
-    /// remember it must record it before it tries again.
+    /// reported it, so the next call can succeed although the writes are still lost. So this call itself leaves
+    /// a note beside the file, which also survives if nobody receives the error, see
+    /// [`files::VolumeFiles::write_back_has_failed`]. If it cannot do that either, the error is the same, and the
+    /// caller must make sure of the note before it tries again.
     ///
     /// A missing backing file is the same error if this call has cut the node off, because the file was there
     /// until then. If the node was cut off before, a missing file is accepted. Otherwise the export of a file
@@ -176,20 +179,31 @@ pub(super) fn open_backing_file(path: &Path) -> Result<File, TargetError> {
 /// a moment ago, and it is an error if nothing is found under its name.
 pub(super) fn write_back(file: &Path, cut_off_by_this_call: bool) -> Result<(), TargetError> {
     match File::open(file).and_then(|file| file.sync_all()) {
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound && !cut_off_by_this_call => Ok(()),
-        result => result.map_err(|source| TargetError::NotWrittenBack {
-            path: file.to_path_buf(),
-            source,
-        }),
+        Err(error) => Err(not_written_back(file, error)),
+    }
+}
+
+/// Leaves the note that the file was not written back, and returns the error that says so.
+fn not_written_back(file: &Path, source: io::Error) -> TargetError {
+    // If this fails, whoever receives the error tries it once more. The first error is the one that matters.
+    files::note_failed_write_back(file).ok();
+    TargetError::NotWrittenBack {
+        path: file.to_path_buf(),
+        source,
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 mod fake {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+    use tokio::sync::watch;
+
     use super::*;
+    use crate::names::VolumeId;
 
     /// What happens to the agent in the middle of its work.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +212,15 @@ mod fake {
         Fail,
         /// The agent stops. Nothing it still tries reaches the kernel, until [`FakeTarget::restart`].
         Stop,
+    }
+
+    /// What becomes of the note when the file cannot be written back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WriteBackFailure {
+        /// The call that has failed leaves it.
+        Noted,
+        /// That fails too. Only the caller learns of the error.
+        NotNoted,
     }
 
     /// A target in memory. Clones share one kernel, so a test can keep one while an agent owns another.
@@ -215,6 +238,7 @@ mod fake {
         exports: BTreeMap<String, FakeExport>,
         /// The number of steps that still work, and what happens then.
         planned_interruption: Option<(usize, Interruption)>,
+        planned_write_back_failure: Option<WriteBackFailure>,
         agent_is_stopped: bool,
     }
 
@@ -231,9 +255,25 @@ mod fake {
             self.kernel().planned_interruption = Some((steps, interruption));
         }
 
+        /// Whether an interruption has stopped the agent. It then must not do anything else either.
+        pub fn agent_is_stopped(&self) -> bool {
+            self.kernel().agent_is_stopped
+        }
+
         /// Whether the planned interruption is still to come. If so, the operation had fewer steps.
         pub fn interruption_is_pending(&self) -> bool {
             self.kernel().planned_interruption.is_some()
+        }
+
+        /// The next time a file is written back, the disk reports an error, and like Linux only this once. Can be
+        /// combined with an interruption.
+        pub fn fail_next_write_back(&self, failure: WriteBackFailure) {
+            self.kernel().planned_write_back_failure = Some(failure);
+        }
+
+        /// Whether nobody has been told about the planned failure yet.
+        pub fn write_back_failure_is_pending(&self) -> bool {
+            self.kernel().planned_write_back_failure.is_some()
         }
 
         /// A new agent starts. The kernel keeps everything.
@@ -396,13 +436,24 @@ mod fake {
                 cut_off_by_this_call = export.namespace_enabled;
                 export.namespace_enabled = false;
             })?;
-            kernel
-                .step("write back the file of", name)
-                .map_err(|error| TargetError::NotWrittenBack {
-                    path: backing_file.to_path_buf(),
-                    source: io::Error::other(error),
-                })?;
-            write_back(backing_file, cut_off_by_this_call)?;
+            let step = kernel.step("write back the file of", name);
+            if kernel.agent_is_stopped {
+                // It learns nothing about the disk.
+                return step;
+            }
+            let disk_error = || io::Error::other("the disk fails in the test");
+            match (kernel.planned_write_back_failure.take(), step) {
+                (None, Ok(())) => write_back(backing_file, cut_off_by_this_call)?,
+                (Some(WriteBackFailure::NotNoted), Ok(()) | Err(_)) => {
+                    return Err(TargetError::NotWrittenBack {
+                        path: backing_file.to_path_buf(),
+                        source: disk_error(),
+                    });
+                }
+                (Some(WriteBackFailure::Noted), Ok(()) | Err(_)) | (None, Err(_)) => {
+                    return Err(not_written_back(backing_file, disk_error()));
+                }
+            }
             kernel.step("remove", name)?;
             kernel.exports.remove(name);
             Ok(())
@@ -419,6 +470,56 @@ mod fake {
                     path: PathBuf::from(name),
                     source: io::ErrorKind::NotFound.into(),
                 }),
+            }
+        }
+    }
+
+    /// A fence on a [`FakeTarget`]. Clones share the disks, which can hang.
+    #[derive(Clone)]
+    pub struct FakeFencer {
+        target: FakeTarget,
+        hanging_volumes: Arc<watch::Sender<BTreeSet<VolumeId>>>,
+    }
+
+    impl FakeFencer {
+        pub fn new(target: FakeTarget) -> Self {
+            Self {
+                target,
+                hanging_volumes: Arc::default(),
+            }
+        }
+
+        /// From now on, no fence of this volume comes to its end.
+        pub fn hang(&self, volume: VolumeId) {
+            self.hanging_volumes
+                .send_if_modified(|volumes| volumes.insert(volume));
+        }
+
+        /// The fences of this volume carry on.
+        pub fn resume(&self, volume: VolumeId) {
+            self.hanging_volumes
+                .send_if_modified(|volumes| volumes.remove(&volume));
+        }
+    }
+
+    impl Fencer for FakeFencer {
+        async fn fence(
+            &self,
+            name: &ExportName,
+            backing_file: &Path,
+            wait: Duration,
+        ) -> Result<FenceOutcome, FenceError> {
+            let mut hanging_volumes = self.hanging_volumes.subscribe();
+            let resumed = hanging_volumes.wait_for(|volumes| !volumes.contains(&name.volume));
+            if tokio::time::timeout(wait, resumed).await.is_err() {
+                return Ok(FenceOutcome::StillRunning);
+            }
+            match self.target.withdraw(name, backing_file) {
+                Ok(()) => Ok(FenceOutcome::Fenced),
+                Err(error @ TargetError::NotWrittenBack { .. }) => {
+                    Err(FenceError::NotWrittenBack(error.to_string()))
+                }
+                Err(error) => Err(FenceError::Failed(error.to_string())),
             }
         }
     }
@@ -471,6 +572,11 @@ mod tests {
         }
     }
 
+    /// Written down here, because the agent and the worker process of another version have to agree on it.
+    fn note_beside(backing_file: &Path) -> PathBuf {
+        backing_file.with_file_name("write-back-failed")
+    }
+
     #[test]
     fn missing_file_is_accepted_only_if_the_node_was_cut_off_before() {
         let (_directory, spec) = example_spec();
@@ -478,24 +584,44 @@ mod tests {
             write_back(&spec.backing_file, cut_off_by_this_call).unwrap();
         }
         fs::remove_file(&spec.backing_file).unwrap();
+        write_back(&spec.backing_file, false).unwrap();
+        assert!(!note_beside(&spec.backing_file).exists());
+
         let error = write_back(&spec.backing_file, true).unwrap_err();
         assert!(
             matches!(error, TargetError::NotWrittenBack { .. }),
             "{error}"
         );
-        write_back(&spec.backing_file, false).unwrap();
+        assert!(note_beside(&spec.backing_file).exists());
     }
 
     #[test]
-    fn failed_fsync_is_always_an_error() {
+    fn failed_fsync_is_always_an_error_and_leaves_a_note() {
         for cut_off_by_this_call in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
             // It can be opened, but it has no fsync.
-            let error = write_back(Path::new("/dev/null"), cut_off_by_this_call).unwrap_err();
+            let file = directory.path().join("data.img");
+            std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+            let error = write_back(&file, cut_off_by_this_call).unwrap_err();
             assert!(
                 matches!(error, TargetError::NotWrittenBack { .. }),
                 "{error}"
             );
+            assert!(note_beside(&file).exists());
         }
+    }
+
+    /// Without the note, the caller at least has to get the error.
+    #[test]
+    fn failed_fsync_is_an_error_also_if_the_note_cannot_be_left() {
+        let (directory, spec) = example_spec();
+        drop(directory);
+        let error = write_back(&spec.backing_file, true).unwrap_err();
+        assert!(
+            matches!(&error, TargetError::NotWrittenBack { source, .. }
+                if source.kind() == io::ErrorKind::NotFound),
+            "{error}"
+        );
     }
 
     #[test]
@@ -514,13 +640,48 @@ mod tests {
                 "{error}"
             );
             assert_eq!(target.status(&spec).unwrap(), ExportStatus::Incomplete);
+            let note = note_beside(&spec.backing_file);
+            assert!(note.exists());
             target.withdraw(&spec.name, &spec.backing_file).unwrap();
             assert_eq!(target.exports(), []);
+            fs::remove_file(note).unwrap();
         };
+
+        let stopped_agent = export();
+        stopped_agent.interrupt_after(3, Interruption::Stop);
+        let error = stopped_agent
+            .withdraw(&spec.name, &spec.backing_file)
+            .unwrap_err();
+        assert!(matches!(error, TargetError::Kernel { .. }), "{error}");
+        assert!(!note_beside(&spec.backing_file).exists());
 
         let failing_disk = export();
         failing_disk.interrupt_after(3, Interruption::Fail);
         check(&failing_disk);
+
+        let failing_disk = export();
+        failing_disk.fail_next_write_back(WriteBackFailure::Noted);
+        check(&failing_disk);
+        assert!(!failing_disk.write_back_failure_is_pending());
+
+        let failing_disk = export();
+        failing_disk.fail_next_write_back(WriteBackFailure::NotNoted);
+        // If the agent is stopped before, the error is still to come.
+        failing_disk.interrupt_after(3, Interruption::Stop);
+        let error = failing_disk
+            .withdraw(&spec.name, &spec.backing_file)
+            .unwrap_err();
+        assert!(matches!(error, TargetError::Kernel { .. }), "{error}");
+        assert!(failing_disk.write_back_failure_is_pending());
+        failing_disk.restart();
+        let error = failing_disk
+            .withdraw(&spec.name, &spec.backing_file)
+            .unwrap_err();
+        assert!(
+            matches!(error, TargetError::NotWrittenBack { .. }),
+            "{error}"
+        );
+        assert!(!note_beside(&spec.backing_file).exists());
 
         let missing_file = export();
         fs::remove_file(&spec.backing_file).unwrap();

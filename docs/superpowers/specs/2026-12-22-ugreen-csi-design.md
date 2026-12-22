@@ -186,7 +186,8 @@ On the NAS: check the free-space margin, store `growing to N`, reserve the added
 file size, then set the new size, sync, store it, and tell the kernel. If the space cannot be reserved, the
 agent cuts the file back to its old size, which frees the partial reservation, stores the old size again and
 returns an error. The volume stays usable. If the agent is interrupted, it finishes the growth, or undoes it
-in the same way, before the next attach. Shrinking is refused.
+in the same way, before the next attach. If the sync fails, writes of the node may be lost, so the agent stores
+that next to the file, as after a failed `fsync` in the fence (see "Detaching: the fence"). Shrinking is refused.
 
 On the node: ask the kernel to rescan, **wait until the disk really has the new size**, run `resize2fs`, and
 check the result. If the size does not arrive, the call returns "unavailable" and never success, because
@@ -238,7 +239,9 @@ created again under the same name.
 
 1. The controller calls `Attach(volume, node)`.
 2. If the volume is attached to this node, with the current boot ID, the agent returns the existing data. If
-   it is attached to another node, or a detach has not finished, it refuses.
+   it is attached to another node, it refuses. If a detach has not finished, whichever node it was for, the
+   agent first runs the fence to its end and only then goes on. If that takes more than 60 seconds, the answer
+   is "not fenced", but the work goes on, and the volume can still become attached to this node later.
 3. The agent checks that `data.img` is a regular file with the recorded size.
 4. It stores `attaching` with a new generation, then builds the subsystem: serial, UUID, file path, enable the
    namespace and **read `enable` back**, allow exactly this node, and link to the port as the last step.
@@ -592,3 +595,6 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
 5. A write error of the NAS's own disk during the fence locks the volume until the owner accepts the possible loss.
 6. A spare file keeps attach and detach working on a completely full NAS volume.
 7. A planned NAS restart may leave the NAS volume not cleanly unmounted. Open until the test on the real NAS.
+8. `Attach` no longer refuses while a detach has not finished, but finishes the fence first. After a failed detach,
+   Kubernetes may call only `Attach`. The volume is still never exported before the end of the fence.
+9. A write error of the NAS's own disk that shows when a volume grows locks the volume like one during the fence.

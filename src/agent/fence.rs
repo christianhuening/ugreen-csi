@@ -15,7 +15,8 @@
 //! find the namespace gone. The kernel locks the directory around it until the first removal has returned, and
 //! only then answers the second one. "Does not exist" therefore means that the fence is complete, and never
 //! that it is still running. If the worker was killed together with the agent, the new one finishes its work.
-//! But what the old worker would have reported is lost, also that it could not write the file back.
+//! What the old worker would have reported is lost, but not that it could not write the file back: for that it
+//! leaves a note beside the file, see [`super::files`].
 //!
 //! While a worker hangs, its container cannot end either, because Docker waits for all of its processes. An
 //! update of the agent then has to wait for the disk, or for a restart of the NAS.

@@ -7,7 +7,7 @@ mod fake_agent;
 mod requirements;
 mod service;
 #[cfg(test)]
-mod test_log;
+pub(crate) mod test_log;
 
 use std::path::Path;
 

@@ -53,6 +53,18 @@ pub enum VolumeState {
     Deleting,
 }
 
+impl VolumeState {
+    /// The attachment, as long as its node may still reach the volume.
+    pub fn attachment(&self) -> Option<&Attachment> {
+        match self {
+            Self::Attaching(attachment)
+            | Self::Attached { attachment, .. }
+            | Self::Detaching(attachment) => Some(attachment),
+            Self::Detached | Self::Deleting => None,
+        }
+    }
+}
+
 /// Why the agent itself detached a volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

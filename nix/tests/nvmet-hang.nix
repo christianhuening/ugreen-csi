@@ -27,6 +27,7 @@ in
 
   testScript = ''
     ${builtins.readFile ../vm/exports.py}
+    import re
     import time
 
     # The other test uses IPv4.
@@ -191,7 +192,7 @@ in
         check_file_is_at_rest(hanging)
         t.assertEqual(workers(), [])
 
-    with subtest("a file that cannot be written back is reported as such, and only once"):
+    with subtest("a file that cannot be written back is reported as such, only once, and leaves a note"):
         nas.succeed(
             "umount /hanging",
             # Without a journal, the file system can still be used after an error.
@@ -203,12 +204,27 @@ in
         )
         failing = Export("failing", 1, client, "/hanging/data.img")
         failing.create()
+        # Only the first MiB of the volume fails, like a bad spot of a disk.
+        extents = nas.succeed(f"filefrag -v -b512 {failing.file}")
+        first_extent = re.search(r"^ *0: +0\.\. *(\d+): +(\d+)\.\.", extents, re.MULTILINE)
+        assert first_extent, extents
+        t.assertGreaterEqual(int(first_extent[1]), 2047)
+        bad_start = int(first_extent[2])
+        bad_end = bad_start + 2048
+        disk_end = int(nas.succeed("blockdev --getsz /dev/disk/by-id/virtio-hanging"))
+        failing_table = [
+            f"0 {bad_start} linear /dev/disk/by-id/virtio-hanging 0",
+            f"{bad_start} 2048 error",
+            f"{bad_end} {disk_end - bad_end} linear /dev/disk/by-id/virtio-hanging {bad_end}",
+        ]
         nas.succeed(
             # Stays in the NAS's memory until somebody calls fsync.
             f"dd if=/dev/urandom of={failing.file} bs=64k count=16 conv=notrunc",
+            "printf '%s\\n' " + " ".join(f"'{line}'" for line in failing_table) + " > /tmp/failing-table",
             "dmsetup suspend --noflush --nolockfs hanging",
-            "dmsetup load hanging --table \"0 $(blockdev --getsz /dev/disk/by-id/virtio-hanging) error\"",
+            "dmsetup load hanging /tmp/failing-table",
             "dmsetup resume hanging",
+            "test ! -e /hanging/write-back-failed",
         )
         error = nas.fail(
             f"target-tool {storage_address} fence {failing.attachment} {failing.file} 20"
@@ -227,6 +243,12 @@ in
         )
         failing.withdraw()
         t.assertEqual(failing.status(), "Missing")
+        # Only the note still tells it, also after the file system was away.
+        nas.succeed(
+            "umount /hanging",
+            "mount /dev/mapper/hanging /hanging",
+            "test -e /hanging/write-back-failed",
+        )
 
     with subtest("the kernel of the NAS reported no problem"):
         t.assertEqual(healthy.status(), "Complete")

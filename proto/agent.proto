@@ -22,6 +22,8 @@ service AgentAdmin {
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
   rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
+  // Unlocks a volume that the NAS could not write back to its disks, see Volume.write_back_failed.
+  rpc AcceptWriteLoss(AcceptWriteLossRequest) returns (AcceptWriteLossResponse);
 }
 
 message GetInfoRequest {}
@@ -76,6 +78,12 @@ message DetachVolumeRequest {
 
 message DetachVolumeResponse {}
 
+message AcceptWriteLossRequest {
+  string volume_id = 1;
+}
+
+message AcceptWriteLossResponse {}
+
 message GetStatusRequest {}
 
 message GetStatusResponse {
@@ -123,6 +131,10 @@ message Volume {
   // Why the volume's record cannot be read. Only volume_id is known then. Empty for every readable record,
   // also if the volume is not fenced: its state then stays VOLUME_STATE_DETACHING.
   string error = 11;
+  // The NAS reported an error when it wrote the volume to its disks, so the node's last writes may be lost. The
+  // volume cannot be attached until the owner accepts that with AcceptWriteLoss. Can already be true while the
+  // volume is attached, after a failed ExpandVolume. The node then carries on, and the next attachment is refused.
+  bool write_back_failed = 12;
 }
 
 message Attachment {
