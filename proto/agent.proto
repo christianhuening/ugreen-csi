@@ -120,7 +120,8 @@ message Volume {
   string reported_node = 9;
   // The node that held the volume when the agent itself detached it, for example after a NAS restart.
   string interrupted_node = 10;
-  // What is wrong with the volume. Empty if nothing is.
+  // Why the volume's record cannot be read. Only volume_id is known then. Empty for every readable record,
+  // also if the volume is not fenced: its state then stays VOLUME_STATE_DETACHING.
   string error = 11;
 }
 

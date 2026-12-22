@@ -1,9 +1,14 @@
 //! A Kubernetes CSI driver that serves block volumes from a UGREEN NAS over NVMe/TCP.
 
 pub mod agent;
+pub mod controller;
+pub mod identity;
 pub mod names;
 pub mod nft;
 pub mod process;
+pub mod publish_context;
+pub mod serve;
+pub mod volume_size;
 
 /// Code generated from the files in `proto/`.
 pub mod proto {

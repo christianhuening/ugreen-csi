@@ -16,6 +16,9 @@ pub const DRIVER_NAME: &str = "ugreen-csi.huenix.de";
 /// Every NVMe subsystem of this driver has a name that starts with this and a colon.
 pub const NQN_PREFIX: &str = "nqn.2026-12.de.huenix.ugreen-csi";
 
+/// The agent's certificate is issued for this name, so that it stays valid when the NAS gets a new address.
+pub const AGENT_TLS_NAME: &str = "ugreen-csi-agent";
+
 /// Identifies one agent and everything that belongs to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
