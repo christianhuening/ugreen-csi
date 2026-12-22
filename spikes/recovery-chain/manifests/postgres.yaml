@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  clusterIP: 10.43.0.100
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: &labels
+      app: postgres
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:18-trixie
+          imagePullPolicy: Never
+          # Before the image's own start script runs, write down what this container finds in its data directory.
+          command: [bash, -c]
+          args:
+            - |
+              listing=$(ls -A /var/lib/postgresql 2>&1 | tr '\n' ' ')
+              version=$(cat "$PGDATA/PG_VERSION" 2>&1)
+              mount=$(awk '$5 == "/var/lib/postgresql" { print $3, $4 }' /proc/self/mountinfo)
+              echo "CONTAINER-START mount=[$mount] listing=[$listing] version=[$version]"
+              exec docker-entrypoint.sh postgres
+          env:
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: trust
+          readinessProbe:
+            exec:
+              command: [pg_isready, --username=postgres]
+            periodSeconds: 2
+          livenessProbe:
+            exec:
+              command: [sh, -c, 'cat "$PGDATA/PG_VERSION"']
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: standin
+        accessModes: [ReadWriteOncePod]
+        resources:
+          requests:
+            storage: 1Gi

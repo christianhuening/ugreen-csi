@@ -1,0 +1,168 @@
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: ugreen-csi.huenix.de
+spec:
+  attachRequired: true
+  requiresRepublish: true
+  fsGroupPolicy: File
+  volumeLifecycleModes: [Persistent]
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: standin
+provisioner: ugreen-csi.huenix.de
+parameters:
+  csi.storage.k8s.io/fstype: ext4
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: standin
+  namespace: kube-system
+---
+# Only for this experiment. The real chart gives each sidecar exactly the permissions it needs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: standin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: standin
+    namespace: kube-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: standin-controller
+  namespace: kube-system
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &controllerLabels
+      app: standin-controller
+  template:
+    metadata:
+      labels: *controllerLabels
+    spec:
+      serviceAccountName: standin
+      containers:
+        - name: controller
+          image: test.local/standin:spike
+          args: [controller]
+          env:
+            - name: CSI_SOCKET
+              value: /csi/csi.sock
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: devices
+              mountPath: /dev
+            - name: state
+              mountPath: /var/lib/standin
+        - name: provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+            - --timeout=120s
+            - --extra-create-metadata
+            - --default-fstype=ext4
+            - --v=4
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+        - name: attacher
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.13.1
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election=true
+            - --timeout=120s
+            - --reconcile-sync=1m
+            - --v=4
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+      volumes:
+        - name: socket
+          emptyDir: {}
+        - name: devices
+          hostPath:
+            path: /dev
+        - name: state
+          hostPath:
+            path: /var/lib/standin
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: standin-node
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: &nodeLabels
+      app: standin-node
+  template:
+    metadata:
+      labels: *nodeLabels
+    spec:
+      hostNetwork: true
+      containers:
+        - name: node
+          image: test.local/standin:spike
+          args: [node]
+          env:
+            - name: CSI_SOCKET
+              value: /csi/csi.sock
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: devices
+              mountPath: /dev
+            - name: state
+              mountPath: /var/lib/standin
+            - name: kubelet
+              mountPath: /var/lib/kubelet
+              mountPropagation: Bidirectional
+        - name: registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/ugreen-csi.huenix.de/csi.sock
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: registration
+              mountPath: /registration
+      volumes:
+        - name: socket
+          hostPath:
+            path: /var/lib/kubelet/plugins/ugreen-csi.huenix.de
+            type: DirectoryOrCreate
+        - name: registration
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+        - name: devices
+          hostPath:
+            path: /dev
+        - name: state
+          hostPath:
+            path: /var/lib/standin
+        - name: kubelet
+          hostPath:
+            path: /var/lib/kubelet
