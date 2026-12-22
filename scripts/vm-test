@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
 # Runs VM tests as the current user: scripts/vm-test <name>...
 #
-# <name> stands for nix/tests/<name>.nix. Several tests run side by side. Each writes its log to
-# target/vm-tests/<name>.log. The exit code is 0 if all tests passed.
+# <name> stands for nix/tests/<name>.nix, and each may be given only once. Several tests are built and run
+# side by side. Each writes its log to target/vm-tests/<name>.log. The exit code is 0 if all tests passed.
 #
 # Building a test with Nix would start its machines as one of Nix's build users, who may not open
 # /dev/kvm on every machine. So Nix only builds the test driver, and this script runs it.
 set -euo pipefail
-# Every test gets its own process group. Stopping the group also stops the test's machines.
+# Every test gets its own process group. Stopping the group also stops the test's build and machines.
 set -m
 
 if [ "$#" -eq 0 ]; then
   echo "usage: scripts/vm-test <name>..." >&2
+  exit 2
+fi
+# Each name has one log and one result, so a second run of it would hide the first one's.
+repeated_names=$(printf '%s\n' "$@" | sort | uniq -d)
+if [ -n "$repeated_names" ]; then
+  echo "usage: scripts/vm-test <name>..., each name once. Given twice: ${repeated_names//$'\n'/ }" >&2
   exit 2
 fi
 
@@ -44,10 +50,19 @@ git -C "$repository" ls-files -z --cached --others --exclude-standard |
   tar -C "$repository" --create --null --files-from=- --ignore-failed-read |
   tar -C "$source_directory" --extract
 
-run_driver() {
-  cd "$1"
+# Builds one test's driver and runs it. It runs as a background job, so that the shell stays able to react
+# to Ctrl-C.
+run_test() {
+  local name=$1 run_directory=$2
+  # Told to stop during the build, wait until Nix has ended and do not start the machines.
+  trap 'exit 143' TERM
+  nix build --out-link "$run_directory/driver" \
+    "path:$source_directory#checks.x86_64-linux.$name.driver" >"$log_directory/$name.log" 2>&1 || exit
+  echo "$name: running"
+  cd "$run_directory"
   # The driver keeps the machines' state in XDG_RUNTIME_DIR, which other tests must not share.
-  XDG_RUNTIME_DIR=$1 TMPDIR=$1 exec ./driver/bin/nixos-test-driver
+  XDG_RUNTIME_DIR=$run_directory TMPDIR=$run_directory exec ./driver/bin/nixos-test-driver \
+    >>"$log_directory/$name.log" 2>&1
 }
 
 failed_tests=()
@@ -66,25 +81,15 @@ for name in "$@"; do
   run_directory=$(mktemp -d "${TMPDIR:-/tmp}/vm-test.XXXXXX")
   temporary_directories+=("$run_directory")
   echo "$name: building"
-  exit_code=0
-  nix build --out-link "$run_directory/driver" \
-    "path:$source_directory#checks.x86_64-linux.$name.driver" >"$log_directory/$name.log" 2>&1 || exit_code=$?
-  if [ "$exit_code" -ne 0 ]; then
-    report "$name" "$exit_code"
-    continue
-  fi
-  echo "$name: running"
-  run_driver "$run_directory" >>"$log_directory/$name.log" 2>&1 </dev/null &
+  run_test "$name" "$run_directory" </dev/null &
   process_ids[$name]=$!
 done
 
 for name in "$@"; do
-  if [ -n "${process_ids[$name]:-}" ]; then
-    exit_code=0
-    wait "${process_ids[$name]}" || exit_code=$?
-    unset "process_ids[$name]"
-    report "$name" "$exit_code"
-  fi
+  exit_code=0
+  wait "${process_ids[$name]}" || exit_code=$?
+  unset "process_ids[$name]"
+  report "$name" "$exit_code"
 done
 
 if [ "${#failed_tests[@]}" -ne 0 ]; then

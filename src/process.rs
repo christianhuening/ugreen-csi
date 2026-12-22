@@ -113,23 +113,28 @@ mod tests {
         assert!(error.to_string().contains("/nonexistent/program"));
     }
 
-    #[tokio::test]
-    async fn run_times_out_without_killing_the_child() {
-        let directory = tempfile::tempdir().unwrap();
-        let released = directory.path().join("released");
-        let finished = directory.path().join("finished");
-        // After its release, the child writes more than a pipe holds. It only gets to its last step if
-        // somebody still reads its output.
+    /// Arguments for `sh`: wait until the file `released` exists, then work, then create `finished`.
+    /// The work is to write more than a pipe holds, so the child only gets to its last step if somebody
+    /// still reads its output.
+    fn waiting_child<'a>(released: &'a Path, finished: &'a Path) -> [&'a OsStr; 5] {
         let script = OsStr::new(
             "while [ ! -e \"$1\" ]; do sleep 0.01; done; head -c 1000000 /dev/zero && touch \"$2\"",
         );
-        let arguments = [
+        [
             OsStr::new("-c"),
             script,
             OsStr::new("sh"),
             released.as_os_str(),
             finished.as_os_str(),
-        ];
+        ]
+    }
+
+    #[tokio::test]
+    async fn run_times_out_without_killing_the_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let released = directory.path().join("released");
+        let finished = directory.path().join("finished");
+        let arguments = waiting_child(&released, &finished);
 
         let error = run("sh", &arguments, Limit::Within(Duration::from_millis(50)))
             .await
@@ -143,5 +148,24 @@ mod tests {
         std::fs::write(&released, "").unwrap();
         wait_until("the child has finished its work", || finished.exists()).await;
         wait_until("the child is reaped", || !process_directory.exists()).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_run_leaves_the_child_running_and_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let released = directory.path().join("released");
+        let finished = directory.path().join("finished");
+        let arguments = waiting_child(&released, &finished);
+
+        // The first poll starts the child. The time limit around the call then drops the future.
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(50),
+            run("sh", &arguments, Limit::None),
+        )
+        .await;
+        assert!(dropped.is_err(), "the child ended before its release");
+
+        std::fs::write(&released, "").unwrap();
+        wait_until("the child has finished its work", || finished.exists()).await;
     }
 }
