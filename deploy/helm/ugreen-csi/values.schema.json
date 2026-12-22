@@ -1,0 +1,102 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["storage"],
+  "properties": {
+    "global": {
+      "description": "Not used. Helm adds it when this chart is part of another one.",
+      "type": "object"
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["address"],
+      "properties": {
+        "address": {
+          "type": "string",
+          "anyOf": [{ "format": "ipv4" }, { "format": "ipv6" }]
+        },
+        "nvmePort": { "$ref": "#/definitions/port" }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secretName": { "$ref": "#/definitions/text" }
+      }
+    },
+    "storageClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "$ref": "#/definitions/text" },
+        "isDefault": { "type": "boolean" },
+        "reclaimPolicy": { "enum": ["Retain", "Delete"] }
+      }
+    },
+    "kubeletDirectory": {
+      "description": "An absolute path without a slash at the end.",
+      "type": "string",
+      "pattern": "^(/[^/]+)+$"
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "$ref": "#/definitions/text" },
+        "tag": { "type": "string" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resources": { "type": "object" },
+        "tolerations": { "$ref": "#/definitions/tolerations" }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "affinity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "nodeAffinity": { "type": "object" }
+          }
+        },
+        "healthPort": { "$ref": "#/definitions/port" },
+        "resources": { "type": "object" },
+        "tolerations": { "$ref": "#/definitions/tolerations" }
+      }
+    },
+    "sidecars": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "images": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provisioner": { "$ref": "#/definitions/text" },
+            "attacher": { "$ref": "#/definitions/text" },
+            "resizer": { "$ref": "#/definitions/text" },
+            "registrar": { "$ref": "#/definitions/text" },
+            "livenessProbe": { "$ref": "#/definitions/text" }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    }
+  },
+  "definitions": {
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "text": { "type": "string", "minLength": 1 },
+    "tolerations": { "type": "array", "items": { "type": "object" } }
+  }
+}

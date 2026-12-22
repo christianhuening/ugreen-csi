@@ -1,0 +1,35 @@
+ugreen-csi {{ .Chart.AppVersion }} is installed. Unofficial. Not affiliated with UGREEN.
+
+Next steps:
+
+1. Give the controller its access to the agent on the NAS, if you have not done so. `agent init` has written the file
+   into the agent's directory on the NAS. It contains a private key, so do not keep copies of it.
+
+     kubectl --namespace {{ .Release.Namespace }} apply --filename kubernetes-secret.yaml
+
+   The controller waits until the Secret "{{ .Values.agent.secretName }}" exists.
+
+2. Wait until all pods are ready.
+
+     kubectl --namespace {{ .Release.Namespace }} get pods --selector app.kubernetes.io/name=ugreen-csi
+
+   No node pods at all? They need a namespace that allows privileged pods:
+
+     kubectl label --overwrite namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged
+
+   A node pod does not get ready? Its log names what is missing on the node:
+
+     kubectl --namespace {{ .Release.Namespace }} logs POD --container driver
+
+   If this node can never have it, for example because its kernel is too old, leave the node out with the value
+   node.affinity. values.yaml shows how. Otherwise later updates do not reach the node pods of ANY node, and
+   `helm upgrade` does not say so.
+{{ if .Values.storageClass.create }}
+3. Create a PersistentVolumeClaim with storageClassName "{{ .Values.storageClass.name }}". Use the access mode ReadWriteOncePod
+   for a database, so that two pods can never write to one volume.
+{{- if eq .Values.storageClass.reclaimPolicy "Retain" }}
+   Deleting the claim later does not delete the volume. That is done on the NAS.
+{{- end }}
+{{- else }}
+3. Create a StorageClass with the provisioner "{{ include "ugreen-csi.driverName" . }}".
+{{- end }}

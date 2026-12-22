@@ -1,0 +1,133 @@
+{{- $pluginDirectory := include "ugreen-csi.pluginDirectory" . }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ugreen-csi-node
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ugreen-csi.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  selector:
+    matchLabels: &selectorLabels
+      app.kubernetes.io/name: ugreen-csi
+      app.kubernetes.io/component: node
+  template:
+    metadata:
+      labels: *selectorLabels
+    spec:
+      # Nothing in this pod talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      priorityClassName: system-node-critical
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # The driver finishes the work that it has begun and then stops, at once if there is none. Killing e2fsck in the
+      # middle of a repair can damage the file system, and on a large volume it can run for minutes.
+      terminationGracePeriodSeconds: 600
+      nodeSelector:
+        kubernetes.io/os: linux
+      {{- with .Values.node.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: driver
+          image: {{ include "ugreen-csi.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - node
+            - {{ printf "--csi-address=%s/csi.sock" $pluginDirectory | quote }}
+            - --node-name=$(NODE_NAME)
+            - {{ printf "--kubelet-directory=%s" .Values.kubeletDirectory | quote }}
+            - {{ printf "--storage-address=%s" .Values.storage.address | quote }}
+            - --storage-port={{ .Values.storage.nvmePort }}
+            - {{ printf "--state-directory=%s" $pluginDirectory | quote }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          # Whether this node has what the driver needs. It says nothing about the NAS.
+          #
+          # There is no liveness probe on purpose: the driver checks its node again and again by itself, and a restart
+          # would repair nothing. Until the next start, nobody could unmount the volumes that work.
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /healthz
+              port: {{ .Values.node.healthPort }}
+            timeoutSeconds: 5
+          securityContext:
+            privileged: true
+          resources:
+            {{- toYaml .Values.node.resources | nindent 12 }}
+          volumeMounts:
+            # At the same path as on the node, because the kubelet names paths in it. What the driver mounts there has
+            # to appear on the node: otherwise pods would write to the node's own disk without any error.
+            - name: kubelet-directory
+              mountPath: {{ .Values.kubeletDirectory | quote }}
+              mountPropagation: Bidirectional
+            - name: devices
+              mountPath: /dev
+            - name: sys
+              mountPath: /sys
+
+        # Both run as root, because the driver's socket and the kubelet's directory belong to root, but without any of
+        # root's special rights.
+        - name: registrar
+          image: {{ .Values.sidecars.images.registrar | quote }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - {{ printf "--kubelet-registration-path=%s/csi.sock" $pluginDirectory | quote }}
+            - --v=2
+          securityContext: &minimalRights
+            {{- include "ugreen-csi.minimalRights" . | nindent 12 }}
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.sidecars.resources | nindent 12 }}
+          volumeMounts:
+            - name: plugin-directory
+              mountPath: /csi
+              readOnly: true
+            - name: registration-directory
+              mountPath: /registration
+        - name: liveness-probe
+          image: {{ .Values.sidecars.images.livenessProbe | quote }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --http-endpoint=127.0.0.1:{{ .Values.node.healthPort }}
+          securityContext: *minimalRights
+          resources:
+            {{- toYaml .Values.sidecars.resources | nindent 12 }}
+          volumeMounts:
+            - name: plugin-directory
+              mountPath: /csi
+              readOnly: true
+      volumes:
+        - name: kubelet-directory
+          hostPath:
+            path: {{ .Values.kubeletDirectory | quote }}
+            type: Directory
+        - name: plugin-directory
+          hostPath:
+            path: {{ $pluginDirectory | quote }}
+            type: DirectoryOrCreate
+        # Every kubelet creates it. If it is missing, kubeletDirectory is wrong, and the pod says so instead of starting.
+        - name: registration-directory
+          hostPath:
+            path: {{ printf "%s/plugins_registry" .Values.kubeletDirectory | quote }}
+            type: Directory
+        - name: devices
+          hostPath:
+            path: /dev
+        - name: sys
+          hostPath:
+            path: /sys

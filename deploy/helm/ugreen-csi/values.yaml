@@ -1,0 +1,87 @@
+# ugreen-csi: block volumes from a UGREEN NAS for Kubernetes. Unofficial. Not affiliated with UGREEN.
+#
+# Only storage.address has to be set. The agent on the NAS has to run first, see deploy/compose/compose.yaml.
+
+storage:
+  # Required: the fixed IP address of the NAS, IPv4 or IPv6, as given to `agent init`. Not a host name.
+  # address: 192.0.2.10
+
+  # The port of the volumes, nvme_port in the agent's settings.
+  nvmePort: 4420
+
+agent:
+  # The Secret with the agent's address and the controller's certificate, in the namespace of this release.
+  # `agent init` has written it to kubernetes-secret.yaml in its directory on the NAS.
+  secretName: ugreen-csi-agent
+
+storageClass:
+  create: true
+  name: ugreen-csi
+  # Whether claims without a storageClassName get their volume from the NAS.
+  isDefault: false
+  # Retain: deleting a claim does not delete its data, and the volume stays on the NAS until you delete it there
+  # with `agent delete`. Delete: the data is gone with the claim.
+  # Kubernetes does not change this in an existing StorageClass. Delete the class first; volumes do not need it.
+  reclaimPolicy: Retain
+
+# The directory of the kubelet on every node, without symbolic links: its option --root-dir. k0s, for example, uses
+# /var/lib/k0s/kubelet and MicroK8s /var/snap/microk8s/common/var/lib/kubelet.
+kubeletDirectory: /var/lib/kubelet
+
+image:
+  repository: ghcr.io/christianhuening/ugreen-csi
+  # Empty: the version that belongs to this chart.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# The one pod that passes the requests of Kubernetes on to the agent.
+controller:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+  tolerations: []
+
+# The pod on every node that connects and mounts the volumes.
+node:
+  # On the node's loopback address, for the health check. Change it if another program on a node has this port.
+  healthPort: 7421
+  # Without a memory limit, because checking a large file system needs much memory for a moment.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+  # A node without this pod cannot use any volume, so it runs on every node.
+  tolerations:
+    - operator: Exists
+  # Which Linux nodes get the pod. Empty: all.
+  #
+  # Leave out every node that can never have what the driver needs, for example because its kernel is too old. The pod
+  # there would never get ready. Kubernetes updates one node pod at a time and waits until it is ready, so the pods of
+  # ALL nodes would then stay on their old version, and `helm upgrade` would not say so.
+  # Pods that use volumes cannot run on a node that is left out, and Kubernetes starts none there. Move the running ones
+  # away first.
+  #
+  # affinity:
+  #   nodeAffinity:
+  #     requiredDuringSchedulingIgnoredDuringExecution:
+  #       nodeSelectorTerms:
+  #         - matchExpressions:
+  #             - key: kubernetes.io/hostname
+  #               operator: NotIn
+  #               values: [name-of-the-node]
+  affinity: {}
+
+# The helpers of the Kubernetes project that run beside the driver.
+sidecars:
+  images:
+    provisioner: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:9e76a2c599ffd7a66f08feeb62ddec61e3545eaa442f8f8f6a495569c0b06829
+    attacher: registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559
+    resizer: registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc
+    registrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5
+    livenessProbe: registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:d06ac4f9242654f278d9c8a4e343b0516542bfc614218d469959c6428765e97f
+  # For each of them.
+  resources:
+    requests:
+      cpu: 5m
+      memory: 24Mi

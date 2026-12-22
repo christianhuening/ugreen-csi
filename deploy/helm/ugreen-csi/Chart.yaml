@@ -1,0 +1,17 @@
+apiVersion: v2
+name: ugreen-csi
+description: Block volumes from a UGREEN NAS for Kubernetes. Unofficial. Not affiliated with UGREEN.
+type: application
+# Both are the version in Cargo.toml.
+version: 0.1.0
+appVersion: 0.1.0
+# Older versions clean up differently after a failed repeated publish. The driver relies on the new way.
+kubeVersion: ">=1.37.0-0"
+home: https://github.com/christianhuening/ugreen-csi
+sources:
+  - https://github.com/christianhuening/ugreen-csi
+keywords:
+  - csi
+  - storage
+  - nvme-tcp
+  - ugreen

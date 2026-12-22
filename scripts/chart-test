@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Checks the Helm chart and the Compose file without a cluster and without Docker: scripts/chart-test
+#
+# It renders the chart with several sets of values, compares every object with the schemas of Kubernetes, and checks
+# what a schema cannot know. All programs and schemas come from the flake (nix/chart-test-tools.nix).
+# shellcheck disable=SC2016 # The dollar signs in the conditions belong to jq.
+set -euo pipefail
+
+kubernetes_version=1.37.3
+
+repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+chart=$repository/deploy/helm/ugreen-csi
+compose_file=$repository/deploy/compose/compose.yaml
+
+work_directory=$(mktemp -d "${TMPDIR:-/tmp}/chart-test.XXXXXX")
+trap 'rm -rf -- "$work_directory"' EXIT
+
+# Nix copies a flake's whole directory, and ours can hold gigabytes of build results. The tools need only this part.
+mkdir "$work_directory/flake"
+cp -R -- "$repository"/{flake.nix,flake.lock,nix} "$work_directory/flake"
+tools=$(nix build --no-link --print-out-paths "path:$work_directory/flake#chart-test-tools")
+PATH=$tools/bin:$PATH
+# Nothing here may ask a real cluster.
+export KUBECONFIG=/dev/null
+
+fail() {
+  echo "FAILED: $1" >&2
+  exit 1
+}
+
+# Usage: holds STATEMENT FILE JQ-CONDITION. The file has one JSON document.
+holds() {
+  local statement=$1 file=$2 condition=$3
+  jq --exit-status "$condition" "$file" >/dev/null || fail "$statement"
+}
+
+# Usage: has_options FILE KIND CONTAINER OPTION... The container must be called with each of these options.
+has_options() {
+  local file=$1 kind=$2 container=$3 option
+  shift 3
+  for option in "$@"; do
+    holds "the container $container is called with $option" "$file" "
+      any(.[] | select(.kind == \"$kind\") | .spec.template.spec.containers[] | select(.name == \"$container\")
+        | .args[]; . == \"$option\")"
+  done
+}
+
+# Usage: render NAME [helm option]... Writes NAME.yaml, and NAME.json with a list of all objects.
+render() {
+  local name=$1
+  shift
+  helm template ugreen-csi "$chart" --namespace storage --kube-version "$kubernetes_version" "$@" \
+    >"$work_directory/$name.yaml"
+  yq eval-all --output-format json '[.]' "$work_directory/$name.yaml" >"$work_directory/$name.json"
+}
+
+# Usage: refuses WHAT EXPECTED-TEXT [helm option]... The chart must not render, and the message must say why.
+refuses() {
+  local what=$1 expected_text=$2 message
+  shift 2
+  if message=$(helm template ugreen-csi "$chart" --kube-version "$kubernetes_version" "$@" 2>&1 >/dev/null); then
+    fail "the chart accepts $what"
+  fi
+  [[ $message == *"$expected_text"* ]] || fail "the message about $what does not contain '$expected_text': $message"
+}
+
+echo "== lint"
+helm lint --strict --kube-version "$kubernetes_version" --set storage.address=192.0.2.10 "$chart"
+
+echo "== render"
+value_sets=(default ipv6 kubelet-directory everything-set no-storage-class)
+render default --set storage.address=192.0.2.10
+render ipv6 --set storage.address=2001:db8:1::10
+render kubelet-directory --set storage.address=192.0.2.10 --set kubeletDirectory=/var/lib/k0s/kubelet
+# Every value once, with contents that YAML would misread if a template did not quote them.
+render everything-set --values - <<'VALUES'
+image: { repository: registry.example.org/ugreen-csi, tag: "1", pullPolicy: Always }
+storage: { address: "2001:db8::", nvmePort: 14420 }
+agent: { secretName: "123" }
+storageClass: { create: true, name: "456", isDefault: true, reclaimPolicy: Delete }
+kubeletDirectory: "/srv/kubelet #1"
+controller:
+  resources: { limits: { memory: 64Mi } }
+  tolerations: [{ key: example.org/storage, operator: Exists, effect: NoSchedule }]
+node:
+  healthPort: 17421
+  resources: {}
+  tolerations: []
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions: [{ key: kubernetes.io/hostname, operator: NotIn, values: ["789"] }]
+sidecars:
+  images: { registrar: "registry.example.org/registrar:test" }
+  resources: {}
+VALUES
+render no-storage-class --set storage.address=192.0.2.10 --set storageClass.create=false
+
+for name in "${value_sets[@]}"; do
+  kubeconform -strict -summary -kubernetes-version "$kubernetes_version" \
+    -schema-location "$tools/share/kubernetes-schemas/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json" \
+    "$work_directory/$name.yaml"
+done
+
+echo "== what must hold for every set of values"
+for name in "${value_sets[@]}"; do
+  objects=$work_directory/$name.json
+  holds "every object of a namespace is in the release's namespace" "$objects" '
+    all(.[] | select(.kind | IN("Deployment", "DaemonSet", "ServiceAccount", "Role", "RoleBinding"));
+      .metadata.namespace == "storage")'
+  holds "only sidecars that need the Kubernetes API have a token" "$objects" '
+    [.[].spec.template.spec // empty] as $pods
+    | ($pods | length == 2 and all(.automountServiceAccountToken == false))
+    and ([$pods[] | . as $pod | .containers[]
+          | select(any(.volumeMounts[]; .name as $mounted
+              | any($pod.volumes[]; .name == $mounted and any(.projected.sources[]?; .serviceAccountToken))))
+          | .name] | sort == ["attacher", "provisioner", "resizer"])'
+  holds "only the driver in the controller pod sees the certificates" "$objects" '
+    [.[] | .kind as $kind | .spec.template.spec // empty | . as $pod | .containers[]
+     | select(any(.volumeMounts[]; .name as $mounted | any($pod.volumes[]; .name == $mounted and .secret)))
+     | [$kind, .name]] == [["Deployment", "driver"]]'
+  holds "only the node plugin is privileged, and the others have no rights at all" "$objects" '
+    [.[] | .kind as $kind | .spec.template.spec // empty | .containers[]
+     | {who: [$kind, .name], rights: .securityContext}]
+    | (map(select(.rights.privileged)) | map(.who) == [["DaemonSet", "driver"]])
+    and (map(select(.rights.privileged | not))
+         | all(.rights.capabilities.drop == ["ALL"] and .rights.allowPrivilegeEscalation == false))'
+  holds "the node plugin shares the kubelet directory with the node, at the same path" "$objects" '
+    .[] | select(.kind == "DaemonSet") | .spec.template.spec
+    | (.volumes[] | select(.name == "kubelet-directory") | .hostPath.path) as $directory
+    | .containers[] | select(.name == "driver")
+    | (.args | any(. == "--kubelet-directory=\($directory)"))
+    and any(.volumeMounts[]; .mountPath == $directory and .mountPropagation == "Bidirectional")'
+  # It could not unmount anything while it waits for its next start, and it notices by itself when all is well again.
+  holds "a node that lacks something shows it, but does not restart the node plugin" "$objects" '
+    .[] | select(.kind == "DaemonSet") | .spec.template.spec.containers[] | select(.name == "driver")
+    | .readinessProbe and (.livenessProbe or .startupProbe | not)'
+
+  # Without the repeated calls, volumes would never come back after a NAS restart.
+  holds "Kubernetes attaches volumes, repeats the publish calls and leaves fsGroup to the driver" "$objects" '
+    .[] | select(.kind == "CSIDriver") | .spec
+    | .attachRequired and .requiresRepublish and .preventPodSchedulingIfMissing and .fsGroupPolicy == "File"'
+  # The agent needs up to 60 seconds to say that a node could not be cut off.
+  for sidecar in provisioner attacher resizer; do
+    has_options "$objects" Deployment "$sidecar" --timeout=120s --leader-election=true \
+      --leader-election-lease-duration=60s --leader-election-renew-deadline=45s --leader-election-retry-period=10s
+  done
+  has_options "$objects" Deployment provisioner --extra-create-metadata --default-fstype=ext4
+  has_options "$objects" Deployment attacher --reconcile-sync=1m
+  # The chart gives the resizer no right to watch pods, which it would do otherwise.
+  has_options "$objects" Deployment resizer --handle-volume-inuse-error=false
+  holds "the kubelet finds the driver's socket, and the driver's records outlive its container" "$objects" '
+    .[] | select(.kind == "DaemonSet") | .spec.template.spec
+    | (.volumes[] | select(.name == "plugin-directory") | .hostPath.path) as $directory
+    | (.containers | map({(.name): .args}) | add) as $arguments
+    | (["--csi-address=\($directory)/csi.sock", "--state-directory=\($directory)"] - $arguments.driver == [])
+    and (["--kubelet-registration-path=\($directory)/csi.sock"] - $arguments.registrar == [])'
+  holds "the health checks ask the port on which the liveness probe container answers" "$objects" '
+    [.[].spec.template.spec.containers // empty
+     | (.[] | select(.name == "driver") | .livenessProbe // .readinessProbe | .httpGet.port) as $port
+     | any(.[] | select(.name == "liveness-probe") | .args[]; test("^--http-endpoint=.*:\($port)$"))]
+    == [true, true]'
+  holds "there are never two controller pods at once" "$objects" '
+    .[] | select(.kind == "Deployment") | .spec | .replicas == 1 and .strategy.type == "Recreate"'
+  holds "node pods use the network of their node, and an update replaces one at a time" "$objects" '
+    .[] | select(.kind == "DaemonSet") | .spec
+    | .updateStrategy == {type: "RollingUpdate", rollingUpdate: {maxUnavailable: 1}}
+    and (.template.spec | .hostNetwork and .dnsPolicy == "ClusterFirstWithHostNet")'
+  holds "Kubernetes gives up ordinary pods first" "$objects" '
+    [.[] | select(.spec.template) | [.kind, .spec.template.spec.priorityClassName]] | sort
+    == [["DaemonSet", "system-node-critical"], ["Deployment", "system-cluster-critical"]]'
+  # Killing e2fsck in the middle of a repair can damage the file system.
+  holds "a stopping node plugin has ten minutes to finish its work" "$objects" '
+    .[] | select(.kind == "DaemonSet") | .spec.template.spec.terminationGracePeriodSeconds == 600'
+done
+
+echo "== what the values change"
+holds "every sidecar image is pinned by tag and digest" "$work_directory/default.json" '
+  [.[].spec.template.spec.containers[]? | select(.name != "driver") | .image]
+  | length == 6 and all(test("^registry[.]k8s[.]io/sig-storage/[a-z-]+:v[0-9.]+@sha256:[0-9a-f]{64}$"))'
+holds "volumes outlive their claims" "$work_directory/default.json" '
+  .[] | select(.kind == "StorageClass") | .reclaimPolicy == "Retain" and (.metadata.annotations | not)'
+holds "volumes come from this driver and can grow" "$work_directory/default.json" '
+  (.[] | select(.kind == "CSIDriver") | .metadata.name) as $driver
+  | .[] | select(.kind == "StorageClass") | .provisioner == $driver and .allowVolumeExpansion'
+has_options "$work_directory/ipv6.json" DaemonSet driver --storage-address=2001:db8:1::10
+has_options "$work_directory/everything-set.json" DaemonSet driver --storage-address=2001:db8:: --storage-port=14420
+holds "every Linux node has a node pod, whatever its taints are" "$work_directory/default.json" '
+  .[] | select(.kind == "DaemonSet") | .spec.template.spec
+  | .nodeSelector == {"kubernetes.io/os": "linux"} and .tolerations == [{operator: "Exists"}] and (.affinity | not)'
+# One node pod that never gets ready would keep Kubernetes from updating all the others.
+holds "a node that can never use the driver can be left out" "$work_directory/everything-set.json" '
+  .[] | select(.kind == "DaemonSet") | .spec.template.spec
+  | .nodeSelector == {"kubernetes.io/os": "linux"}
+  and (.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+    == [{matchExpressions: [{key: "kubernetes.io/hostname", operator: "NotIn", values: ["789"]}]}])'
+holds "a default StorageClass is marked as such" "$work_directory/everything-set.json" '
+  .[] | select(.kind == "StorageClass")
+  | .metadata.annotations["storageclass.kubernetes.io/is-default-class"] == "true" and .reclaimPolicy == "Delete"'
+if grep --fixed-strings /var/lib/kubelet "$work_directory/kubelet-directory.yaml"; then
+  fail "another kubelet directory is not used everywhere"
+fi
+holds "no StorageClass if none is wanted" "$work_directory/no-storage-class.json" 'all(.[]; .kind != "StorageClass")'
+
+echo "== what the chart refuses"
+address=(--set storage.address=192.0.2.10)
+refuses "a missing address" "missing property 'address'"
+refuses "a host name as address" "/storage/address" --set storage.address=nas.example.org
+refuses "an address with a port" "/storage/address" --set storage.address=192.0.2.10:4420
+refuses "a misspelled value" "'adress' not allowed" "${address[@]}" --set storage.adress=192.0.2.10
+refuses "a relative kubelet directory" "/kubeletDirectory" "${address[@]}" --set kubeletDirectory=var/lib/kubelet
+refuses "an unknown reclaim policy" "/storageClass/reclaimPolicy" "${address[@]}" --set storageClass.reclaimPolicy=Keep
+refuses "a misplaced node affinity" "/node/affinity" "${address[@]}" \
+  --set node.affinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms=
+refuses "an older Kubernetes" "1.36.9" "${address[@]}" --kube-version 1.36.9
+
+echo "== notes after the installation"
+helm install ugreen-csi "$chart" --dry-run=client "${address[@]}" |
+  sed --quiet '/^NOTES:/,$p' >"$work_directory/notes.txt"
+# The label often exists already, and kubectl then refuses to change it without this option.
+grep --quiet 'kubectl label --overwrite ' "$work_directory/notes.txt" ||
+  fail "the command for privileged pods does not change a label that is already there"
+
+echo "== Compose file"
+docker-compose --file "$compose_file" config --format json >"$work_directory/compose.json"
+holds "the agent can do its work and comes back after a restart" "$work_directory/compose.json" '
+  .services.agent | .privileged and .network_mode == "host" and .restart == "always"'
+holds "the agent sees its directory at the same path as the NAS, and the kernel modules read-only" \
+  "$work_directory/compose.json" '
+  .services.agent
+  | .command as $command
+  | ($command[-1]) as $directory
+  | $command == ["agent", "run", "--directory", $directory]
+  and any(.volumes[]; .source == $directory and .target == $directory and (.read_only | not)
+    and .bind and .bind.create_host_path != false)
+  and any(.volumes[]; .source == "/lib/modules" and .target == "/lib/modules" and .read_only)'
+
+echo "== one version everywhere"
+version=$(yq '.package.version' "$repository/Cargo.toml")
+[[ $(helm show chart "$chart" | yq '.version + " " + .appVersion') == "$version $version" ]] ||
+  fail "Chart.yaml does not have the version $version of Cargo.toml"
+image=ghcr.io/christianhuening/ugreen-csi:$version
+holds "the chart uses the image of version $version" "$work_directory/default.json" "
+  [.[].spec.template.spec.containers[]? | select(.name == \"driver\") | .image] == [\"$image\", \"$image\"]"
+# Also in the command that its comments give for the first start.
+[[ $(grep --only-matching "${image%:*}:[^ ]*" "$compose_file" | sort --unique) == "$image" ]] ||
+  fail "the Compose file does not use the image of version $version everywhere"
+
+echo "chart-test: passed"

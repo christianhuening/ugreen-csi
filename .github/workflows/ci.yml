@@ -31,6 +31,17 @@ jobs:
       - run: cargo test --locked
       - run: cargo deny --locked check
 
+  # The Helm chart and the Compose file, without a cluster.
+  chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: scripts/chart-test
+
   # Every file in nix/tests is a check of the flake, and every check gets a job of its own below.
   list-vm-tests:
     runs-on: ubuntu-latest

@@ -1,0 +1,59 @@
+# ugreen-csi: the part that runs on the NAS. It keeps the volumes of a Kubernetes cluster as files and serves them to
+# the cluster's nodes. Unofficial. Not affiliated with UGREEN.
+#
+# 1. Choose a directory for the volumes. It must lie directly on an ext4 volume of the NAS (/volume1, /volume2, ...),
+#    not in a shared folder, and must not be used for anything else. If it is not /volume1/ugreen-csi, change it here:
+
+x-directory: &directory /volume1/ugreen-csi
+
+# 2. Prepare that directory. Do this only once, over SSH, with your own values:
+#
+#      sudo docker run --rm --network host --volume /volume1/ugreen-csi:/volume1/ugreen-csi \
+#        ghcr.io/christianhuening/ugreen-csi:0.1.0 agent init --directory /volume1/ugreen-csi \
+#        --storage-address 192.0.2.10 --client 192.0.2.11 --client 192.0.2.12
+#
+#      --directory         the directory from step 1. It also stands twice behind --volume
+#      --storage-address   the IP address of this NAS. It has to stay the same for ever
+#      --client            the IP address of a cluster node, once for every node. Only they get to the volumes
+#
+#    The settings are then in the file agent.toml in that directory. To change them later, for example for a new node,
+#    edit that file and restart this container.
+#
+# 3. Start this file as a project in UGREEN's Docker app.
+#
+# 4. Ask whether everything is as it should be. Do that again after every update of UGOS or of the Docker app:
+#
+#      sudo docker exec ugreen-csi-agent ugreen-csi agent status
+#
+# 5. Copy kubernetes-secret.yaml from the directory to the computer from which you manage the cluster. Whoever has
+#    this file can delete all volumes, so remove the copy when the cluster has it. Then install the Helm chart.
+#
+# You can stop, update and restart this container at any time: volumes in use keep working. Nothing below has to be
+# changed.
+
+services:
+  agent:
+    image: ghcr.io/christianhuening/ugreen-csi:0.1.0
+    container_name: ugreen-csi-agent
+    command: [agent, run, --directory, *directory]
+    # The NAS's own kernel serves the volumes, and the agent has to set it up. No container may do that without this
+    # line. It makes the agent as powerful as the administrator of the NAS.
+    privileged: true
+    # The agent answers at the NAS's own address, and its firewall rules have to apply to the NAS, not to a container.
+    network_mode: host
+    # Also after a restart of the NAS. If the volume is not there yet, the agent ends and is started again.
+    restart: always
+    volumes:
+      # The volumes, at the same path as on the NAS, because the NAS's kernel opens the files by that path.
+      - type: bind
+        source: *directory
+        target: *directory
+        bind:
+          # Without this, Docker would give up for good if it starts before the NAS has its volumes ready. The agent
+          # never takes an empty directory for its own.
+          create_host_path: true
+      # The kernel modules that the agent loads.
+      - type: bind
+        source: /lib/modules
+        target: /lib/modules
+        read_only: true

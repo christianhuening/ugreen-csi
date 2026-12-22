@@ -27,6 +27,10 @@
     {
       packages = forEachSystem (pkgs: {
         default = pkgs.pkgsStatic.callPackage ./nix/package.nix { };
+        # The container image, for the architecture on which it is built.
+        image = pkgs.callPackage ./nix/image.nix { };
+        # For scripts/chart-test.
+        chart-test-tools = pkgs.callPackage ./nix/chart-test-tools.nix { };
       });
 
       devShells = forEachSystem (pkgs: {

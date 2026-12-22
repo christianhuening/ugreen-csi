@@ -1,0 +1,85 @@
+# For the sidecars of the controller pod. The driver itself never talks to the Kubernetes API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ugreen-csi-controller
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ugreen-csi.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ugreen-csi-controller
+  labels:
+    {{- include "ugreen-csi.labels" . | nindent 4 }}
+rules:
+  # The provisioner creates and deletes them, the attacher and the resizer change them.
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, watch]
+  # The resizer reports its progress there.
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, csinodes]
+    verbs: [get, list, watch]
+  # The attacher carries them out. The provisioner looks whether a volume is still attached before it deletes it.
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments/status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ugreen-csi-controller
+  labels:
+    {{- include "ugreen-csi.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ugreen-csi-controller
+subjects:
+  - kind: ServiceAccount
+    name: ugreen-csi-controller
+    namespace: {{ .Release.Namespace | quote }}
+---
+# Leader election.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ugreen-csi-controller
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ugreen-csi.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ugreen-csi-controller
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "ugreen-csi.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ugreen-csi-controller
+subjects:
+  - kind: ServiceAccount
+    name: ugreen-csi-controller
+    namespace: {{ .Release.Namespace | quote }}
