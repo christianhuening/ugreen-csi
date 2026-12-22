@@ -303,8 +303,9 @@ pub enum AgentError { NotFound, AlreadyExists, AttachedElsewhere { node: String 
 ```
 
 Rules beyond the design's text: `start` stores the new states and starts the fences, but does not wait for a fence that hangs; that
-volume stays `detaching` and the others are served. One damaged record makes that volume return `DamagedRecord` and appear in `list` with `error` set and
-its `reported_node` unknown, so CSI `ListVolumes` returns an error as a whole (design: never a partial list). The answer counter goes
+volume stays `detaching` and the others are served. One damaged record makes that volume return `DamagedRecord` and appear in `list` with its ID (the directory's
+name), `error` set and no node, so that all others keep recovering. CSI `ListVolumes` lists it without a node: the list stays complete, and
+Kubernetes' attempts to attach it get the clear error. `error` is set for unreadable records only, not for "not fenced". The answer counter goes
 up after the reply value is built; three answers make `reported_node` visible. `interrupted` is set only by the agent itself and cleared by
 `detach`. `delete` refuses while `interrupted` is set, whoever asks. Every `attach` that creates a new generation first finishes or undoes an
 interrupted growth and calls `restore_reservation`; if that lacks space, it logs a warning and attaches anyway.
@@ -378,7 +379,7 @@ Capabilities exactly as in the design. Publish context keys: `generation`, `tran
 come from `csi.storage.k8s.io/pvc/name` and `.../namespace` and may be missing. `node_id` is the Kubernetes node name. The agent client reconnects by itself; calls have a limit
 of 110 s.
 
-- [ ] Tests: `raw_block_and_unknown_fs_are_refused_clearly`, `multi_node_modes_are_refused`, `list_volumes_fails_when_the_agent_is_unreachable_or_reports_an_error`,
+- [ ] Tests: `raw_block_and_unknown_fs_are_refused_clearly`, `multi_node_modes_are_refused`, `list_volumes_fails_when_the_agent_is_unreachable_or_loading`, `list_volumes_keeps_a_damaged_volume_without_a_node`,
   `list_volumes_pages_with_tokens`, `unpublish_of_unknown_volume_succeeds`, `publish_context_has_every_key`, `create_without_claim_metadata_works`, `probe_does_not_depend_on_the_nas`,
   `unknown_storage_class_parameter_is_refused`.
 - [ ] Implement, commit.
