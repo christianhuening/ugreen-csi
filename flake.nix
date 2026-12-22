@@ -63,6 +63,8 @@
               imports = [ ./nix/tests/${name}.nix ];
               _module.args = { inherit machines self; };
               inherit name;
+              # In seconds. A test that hangs would otherwise block its job for an hour. A longer test can change it.
+              globalTimeout = lib.mkDefault (20 * 60);
               # Fail at once where /dev/kvm is missing. Emulation would run into time limits instead.
               qemu.forceAccel = true;
             };

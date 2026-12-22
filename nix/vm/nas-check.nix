@@ -73,6 +73,7 @@
     { nodes, ... }:
     ''
       import re
+      from datetime import timedelta
 
       # Not in the NAS's search path, because the script must not depend on it.
       NFT = "${nodes.nas.nixpkgs.pkgs.nftables}/bin/nft"
@@ -107,7 +108,9 @@
               "containers": "docker container ls --all --quiet",
               "images": "docker image ls --all --quiet --no-trunc",
           }
-          return {name: nas.succeed(command) for name, command in questions.items()}
+          # Once, on GitHub, the first of these commands never returned, and nobody knows why. With a limit, the log
+          # shows whether the command hangs or the connection to the machine is broken.
+          return {name: nas.succeed(command, timeout=timedelta(minutes=1)) for name, command in questions.items()}
 
 
       def start_export(options="", output=">/run/export.log 2>&1", start="exec nas-check"):
