@@ -263,8 +263,9 @@ in
         client.succeed(f"grep 'is safe' '{THREE}/file' && touch '{THREE}/new'")
 
     with subtest("a volume can be given up while the NAS is away"):
-        # Afterwards the kernel has everything in memory that it needs to write without the NAS.
-        client.succeed(f"sync --file-system '{THREE}'; cat '{THREE}/file'")
+        # The same kind of write as below. Afterwards the kernel has everything in memory that it needs for that without
+        # the NAS, also the list of free blocks. Reading the file is not enough.
+        client.succeed(f"echo is safe > '{THREE}/file'; sync --file-system '{THREE}'")
         nas.block()
         within_5_seconds(client, f"echo will be lost > '{THREE}/file'")
         # The pod can go, but not the volume.
