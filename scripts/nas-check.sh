@@ -795,6 +795,20 @@ watch_table() {
   fi
 }
 
+# The numbers of the processes above this one: sudo, the shell, the SSH connection and so on. When one of them ends,
+# the one below it gets another parent, so the list changes.
+processes_above() {
+  local process=$$ key value parent
+  while ((process > 1)); do
+    parent=0
+    while read -r key value; do
+      [[ $key != PPid: ]] || parent=$value
+    done 2>/dev/null <"/proc/$process/status" || true
+    process=$parent
+    echo "$process"
+  done
+}
+
 wait_for_enter() {
   local read_status
   while true; do
@@ -805,6 +819,14 @@ wait_for_enter() {
     # More than 128 means that the time was up.
     if ((read_status > 0 && read_status <= 128)); then
       echo "The input has ended, so nobody can press Enter."
+      exit 1
+    fi
+    # sudo can outlive a lost connection without passing any signal on. Its terminal for this script then stays open
+    # as well, so this is the only sign.
+    if [[ $(processes_above) != "$processes_at_start" ]]; then
+      # Nobody reads from that terminal any more, and it must not block the cleanup.
+      [[ ! -t 1 ]] || exec >/dev/null 2>&1
+      echo "The session that started this test has ended, so nobody can press Enter."
       exit 1
     fi
     watch_table
@@ -839,6 +861,8 @@ judge_export() {
 }
 
 run_export() {
+  # Now, because the connection can be lost at any moment from here on.
+  processes_at_start=$(processes_above)
   [[ -n $client_address ]] || stop_with_usage_error "export needs --client with the address of the second machine"
   is_ipv4_address "$client_address" || stop_with_usage_error "$client_address is not an IPv4 address"
   find_storage_address

@@ -95,13 +95,13 @@
           return {name: nas.succeed(command) for name, command in questions.items()}
 
 
-      def start_export(options="", output=">/run/export.log 2>&1"):
+      def start_export(options="", output=">/run/export.log 2>&1", start="exec nas-check"):
           """Starts the script as from a terminal: with an input that stays open and in a process group of its own."""
           nas.succeed("rm -f /run/answers /run/export.log && mkfifo /run/answers")
           nas.succeed(
               "systemd-run --unit=export --property=RemainAfterExit=yes --property=IgnoreSIGPIPE=no "
               "--property=SuccessExitStatus='1 129 130 SIGKILL' --setenv=PATH=\"$PATH\" bash -c "
-              f"'exec nas-check export --yes --client 192.0.2.11 --image {image} {options} "
+              f"'{start} export --yes --client 192.0.2.11 --image {image} {options} "
               f"0<>/run/answers {output}'"
           )
 
@@ -435,6 +435,19 @@
                       nas.succeed(f"timeout 120 lose-terminal '{sudo} bash {script} export {options}{output}'")
                       nas.wait_until_fails("pgrep --full '[n]as-check export'", timeout=60)
                       t.assertEqual(nas_state(), clean_state, f"attempt {attempt}, {sudo}, output: {output}")
+
+          # sudo 1.9.17 sometimes outlives the connection and tells the script nothing. Here the shell above the script
+          # vanishes: there is no signal, and the input stays open.
+          for line in ["Creating", WAITING]:
+              start_export(start=": && nas-check", output=">/run/export.log 2>&1; exit")
+              wait_for_line(line)
+              nas.succeed("systemctl kill --kill-whom=main --signal=KILL export")
+              nas.wait_until_fails("pgrep --full '[n]as-check export'", timeout=60)
+              printed = nas.succeed("cat /run/export.log")
+              nas.succeed("systemctl stop export")
+              t.assertIn("The session that started this test has ended", printed)
+              t.assertIn("PASS  cleanup", printed)
+              t.assertEqual(nas_state(), clean_state, f"shell killed at: {line}")
 
       with subtest("cleanup removes what a killed run left, also without its container"):
           start_export()
