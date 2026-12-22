@@ -48,15 +48,7 @@ async fn run(arguments: &[&str]) -> Result<(), String> {
 
 fn read_table(arguments: &[&str]) -> Result<TableSpec, String> {
     match arguments {
-        ["agent", directory] => {
-            let settings = load_settings(directory)?;
-            Ok(nft::agent_table(
-                settings.storage_address,
-                settings.nvme_port,
-                settings.agent_port,
-                &settings.allowed_clients,
-            ))
-        }
+        ["agent", directory] => Ok(load_settings(directory)?.firewall_table()),
         ["node", storage_address, port] => {
             let storage_address = storage_address.parse().map_err(|_| USAGE)?;
             Ok(nft::node_table(

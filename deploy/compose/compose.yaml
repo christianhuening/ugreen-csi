@@ -43,6 +43,12 @@ services:
     network_mode: host
     # Also after a restart of the NAS. If the volume is not there yet, the agent ends and is started again.
     restart: always
+    # Otherwise the log would grow without end.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     volumes:
       # The volumes, at the same path as on the NAS, because the NAS's kernel opens the files by that path.
       - type: bind

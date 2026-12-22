@@ -1,12 +1,15 @@
 use std::ffi::OsString;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use ipnet::IpNet;
 use ugreen_csi::agent::fence::EXIT_CODE_NOT_WRITTEN_BACK;
-use ugreen_csi::agent::nvmet;
+use ugreen_csi::agent::settings::{self, parse_client};
 use ugreen_csi::agent::target::TargetError;
+use ugreen_csi::agent::{admin, nvmet, run, setup};
 use ugreen_csi::controller;
 use ugreen_csi::names::{ExportName, VolumeId};
 use ugreen_csi::node::{self, NodeSettings, abandon, helper};
@@ -51,6 +54,41 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AgentCommand {
+    /// Prepares the volume directory of a new agent: settings, certificates and the Secret for Kubernetes.
+    Init {
+        /// The directory for the volumes, directly on an ext4 volume of the NAS.
+        #[arg(long)]
+        directory: PathBuf,
+        /// The fixed IP address of the NAS, under which the cluster nodes reach it.
+        #[arg(long, value_name = "ADDRESS")]
+        storage_address: IpAddr,
+        /// The address of a cluster node, or a network of nodes. Can be given more than once.
+        #[arg(long = "client", value_name = "ADDRESS", required = true, num_args = 1.., value_parser = parse_client)]
+        clients: Vec<IpNet>,
+    },
+    /// Runs the agent until it is told to end.
+    ///
+    /// Exit code 3: the directory has no marker, so the NAS volume is not mounted or `agent init` has not run.
+    /// Exit code 4: another agent is running in the directory.
+    Run {
+        #[arg(long)]
+        directory: PathBuf,
+    },
+    /// Checks the NAS and shows everything that is not as it should be. Run it after every update of the NAS.
+    Status,
+    /// Shows all volumes.
+    Volumes,
+    /// Cuts off the node that holds a volume. If the cluster still uses the volume, Kubernetes attaches it again.
+    Detach { volume: VolumeId },
+    /// Deletes a detached volume. ALL OF ITS DATA IS LOST.
+    Delete {
+        volume: VolumeId,
+        /// The volume's ID once more. Without this option, the command asks for it.
+        #[arg(long, value_name = "VOLUME")]
+        confirm: Option<VolumeId>,
+    },
+    /// Unlocks a volume after the NAS has failed to write it to its disks. Check the disks first.
+    AcceptWriteLoss { volume: VolumeId },
     /// Cuts one export off. Only the agent itself runs this, see src/agent/fence.rs.
     #[command(hide = true)]
     FenceWorker {
@@ -88,9 +126,7 @@ async fn main() -> ExitCode {
         .with_target(false)
         .init();
     let result = match command_line.command {
-        Command::Agent(AgentCommand::FenceWorker { name, file }) => {
-            return run_fence_worker(&name, &file);
-        }
+        Command::Agent(command) => return run_agent_command(command).await,
         Command::NodeHelper { arguments } => return helper::main(arguments.into_iter()),
         Command::Controller {
             csi_address,
@@ -126,6 +162,61 @@ async fn run_node(
             .map_err(|error| error.to_string()),
         (None, Some(settings)) => node::run(settings).await.map_err(|error| error.to_string()),
         (None, None) => Err("the options of `ugreen-csi node` are missing".to_string()),
+    }
+}
+
+async fn run_agent_command(command: AgentCommand) -> ExitCode {
+    let result = match command {
+        AgentCommand::Init {
+            directory,
+            storage_address,
+            clients,
+        } => return init_agent(&directory, storage_address, &clients),
+        AgentCommand::Run { directory } => {
+            let exit_code = match run::run(&directory).await {
+                Ok(()) => 0,
+                Err(error) => {
+                    tracing::error!("{error}");
+                    error.exit_code()
+                }
+            };
+            // Returning would wait for a thread that hangs with a disk of the NAS.
+            std::process::exit(exit_code.into());
+        }
+        AgentCommand::Status => admin::status().await,
+        AgentCommand::Volumes => admin::volumes().await,
+        AgentCommand::Detach { volume } => admin::detach(volume).await,
+        AgentCommand::Delete { volume, confirm } => admin::delete(volume, confirm).await,
+        AgentCommand::AcceptWriteLoss { volume } => admin::accept_write_loss(volume).await,
+        AgentCommand::FenceWorker { name, file } => return run_fence_worker(&name, &file),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_agent(directory: &Path, storage_address: IpAddr, clients: &[IpNet]) -> ExitCode {
+    match setup::init(directory, storage_address, clients) {
+        Ok(()) => {
+            println!(
+                "{0} is ready for `agent run`. The settings are in {0}/{1}.\n\
+                 Give {0}/{2} to the cluster, in the namespace of the driver:\n  \
+                 kubectl apply --namespace <namespace> --filename {2}\n\
+                 Whoever has this file can read and delete all volumes.",
+                directory.display(),
+                settings::SETTINGS_FILE,
+                setup::SECRET_FILE,
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -221,5 +312,52 @@ mod tests {
         assert!(error.contains("--state-directory"), "{error}");
         assert!(parse_node(&["abandon", directory]).is_err());
         assert!(parse_node(&["abandon", "pvc-1", directory]).is_err());
+    }
+
+    fn agent_command(arguments: &str) -> Result<AgentCommand, clap::Error> {
+        let arguments = arguments.split(' ');
+        let parsed =
+            CommandLine::try_parse_from(["ugreen-csi", "agent"].into_iter().chain(arguments));
+        parsed.map(|command_line| {
+            let Command::Agent(command) = command_line.command else {
+                panic!("this is not a command of the agent");
+            };
+            command
+        })
+    }
+
+    #[test]
+    fn clients_can_be_given_together_or_one_by_one() {
+        for given_clients in [
+            "--client 192.0.2.11 198.51.100.0/24",
+            "--client 192.0.2.11 --client 198.51.100.0/24",
+        ] {
+            let command = agent_command(&format!(
+                "init --directory /volume1/ugreen-csi --storage-address 192.0.2.10 {given_clients}"
+            ));
+            let AgentCommand::Init { clients, .. } = command.unwrap() else {
+                panic!("this is not `init`");
+            };
+            let expected = ["192.0.2.11/32", "198.51.100.0/24"];
+            assert_eq!(clients, expected.map(|client| client.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn incomplete_or_wrong_arguments_are_refused() {
+        let volume = "c49f7492-b056-5a64-bf87-0008eb674168";
+        agent_command(&format!("delete {volume} --confirm {volume}")).unwrap();
+        for arguments in [
+            "init --directory /volume1/ugreen-csi --storage-address 192.0.2.10",
+            "init --directory /volume1/ugreen-csi --storage-address 192.0.2.10 --client node-1",
+            "run",
+            "detach",
+            "detach pvc-1",
+            "delete",
+            &format!("delete {volume} --confirm"),
+            "accept-write-loss",
+        ] {
+            assert!(agent_command(arguments).is_err(), "{arguments}");
+        }
     }
 }

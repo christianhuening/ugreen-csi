@@ -1,4 +1,4 @@
-//! What the controller logs while its tests run. They run at the same time and share this log, so look only for
+//! What the program logs while its tests run. They run at the same time and share this log, so look only for
 //! lines with a text that no other test uses, such as the ID of a volume with a name of its own.
 
 use std::io;
@@ -18,8 +18,8 @@ impl io::Write for LogWriter {
     }
 }
 
-/// Must have returned before the controller logs anything in any test. If a thread reaches a log line while
-/// another one is still in here, `tracing` can take that line for unwanted until the program ends.
+/// Must have returned before the agent or the controller logs anything in any test. If a thread reaches a log line
+/// while another one is still in here, `tracing` can take that line for unwanted until the program ends.
 pub fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {

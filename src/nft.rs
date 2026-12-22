@@ -160,6 +160,15 @@ pub async fn check(table: &TableSpec) -> Result<(), NftError> {
     Ok(())
 }
 
+/// Removes the table, whatever is in it. Returns whether there was one.
+pub async fn remove(table: &TableSpec) -> Result<bool, NftError> {
+    if !exists(table).await? {
+        return Ok(false);
+    }
+    run_nft(&["delete", "table", "inet", table.name], String::new()).await?;
+    Ok(true)
+}
+
 /// Whether the table is in place exactly as described, without anything missing, changed or added.
 pub async fn is_applied(table: &TableSpec) -> Result<bool, NftError> {
     let arguments = ["--stateless", "list", "table", "inet", table.name];
@@ -168,16 +177,20 @@ pub async fn is_applied(table: &TableSpec) -> Result<bool, NftError> {
         Err(error) => error,
     };
     // A missing table is an error for nft like any other. The list of tables tells them apart.
-    let output = run_nft(&["list", "tables", "inet"], String::new()).await?;
-    let heading = format!("table inet {}", table.name);
-    if String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .any(|line| line.trim() == heading)
-    {
+    if exists(table).await? {
         Err(error)
     } else {
         Ok(false)
     }
+}
+
+/// Whether there is a table with this name.
+async fn exists(table: &TableSpec) -> Result<bool, NftError> {
+    let output = run_nft(&["list", "tables", "inet"], String::new()).await?;
+    let heading = format!("table inet {}", table.name);
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.trim() == heading))
 }
 
 impl TableSpec {

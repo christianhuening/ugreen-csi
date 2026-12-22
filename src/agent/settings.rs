@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, de};
 use thiserror::Error;
 
-use crate::nft::ipv4_written_as_ipv6;
+use crate::nft::{self, TableSpec, ipv4_written_as_ipv6};
 
 /// The name of the settings file in the volume directory.
 pub const SETTINGS_FILE: &str = "agent.toml";
@@ -60,11 +60,16 @@ pub enum SettingsError {
 impl AgentSettings {
     pub fn load(directory: &Path) -> Result<Self, SettingsError> {
         let file = directory.join(SETTINGS_FILE);
-        let text = match fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(source) => return Err(SettingsError::Read { file, source }),
-        };
-        let settings = match toml::from_str::<Self>(&text) {
+        match fs::read_to_string(&file) {
+            Ok(text) => Self::from_text(directory, &text),
+            Err(source) => Err(SettingsError::Read { file, source }),
+        }
+    }
+
+    /// Reads settings that are, or are going to be, the content of the file in this directory.
+    pub(super) fn from_text(directory: &Path, text: &str) -> Result<Self, SettingsError> {
+        let file = directory.join(SETTINGS_FILE);
+        let settings = match toml::from_str::<Self>(text) {
             Ok(settings) => Self {
                 directory: directory.to_path_buf(),
                 ..settings
@@ -128,6 +133,16 @@ impl AgentSettings {
         }
     }
 
+    /// The table with which the agent protects its ports, if the firewall is managed.
+    pub fn firewall_table(&self) -> TableSpec {
+        nft::agent_table(
+            self.storage_address,
+            self.nvme_port,
+            self.agent_port,
+            &self.allowed_clients,
+        )
+    }
+
     /// The entries of `allowed_clients` that the firewall leaves out. They have another IP version than the
     /// storage address, so nobody can reach it from there.
     pub fn ignored_clients(&self) -> Vec<IpNet> {
@@ -154,7 +169,8 @@ fn deserialize_clients<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec
         .collect()
 }
 
-fn parse_client(text: &str) -> Result<IpNet, String> {
+/// Reads one entry of `allowed_clients`: an address or a network.
+pub fn parse_client(text: &str) -> Result<IpNet, String> {
     let network = parse_address_or_network(text).ok_or_else(|| {
         format!("{text:?} is neither an IP address nor a network such as \"192.0.2.0/24\"")
     })?;

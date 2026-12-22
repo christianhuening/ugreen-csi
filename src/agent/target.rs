@@ -57,11 +57,25 @@ pub enum TargetError {
     NotWrittenBack { path: PathBuf, source: io::Error },
     #[error("the storage port is closed")]
     PortClosed,
-    #[error("the storage port is already open with other settings: {found:?} instead of {expected:?} in {}", .path.display())]
+    #[error(
+        "the storage port is already open with other settings: {found:?} instead of {expected:?} in {}. Perhaps other \
+         software on the NAS uses the kernel's NVMe target. Stop it, then restart the NAS",
+        .path.display()
+    )]
     PortDiffers {
         path: PathBuf,
         expected: String,
         found: String,
+    },
+    /// Only from [`Target::close_outdated_port`].
+    #[error(
+        "the storage port is still open at {found} and not at {expected}, and the number of attachments that use \
+         it is {users}"
+    )]
+    OutdatedPortInUse {
+        expected: String,
+        found: String,
+        users: usize,
     },
     #[error("{0:?} belongs to this driver, but this version cannot read the name")]
     UnknownExport(String),
@@ -75,6 +89,13 @@ pub enum TargetError {
 /// run at a time, and a call runs until it has returned, even if nobody waits for it any more. Different
 /// volumes do not wait for each other.
 pub trait Target: Send + Sync + 'static {
+    /// Closes the storage port if an earlier agent has opened it with other settings, so that `open_port` can open it
+    /// with the present ones. Changes nothing if it is closed or right.
+    ///
+    /// Fails with [`TargetError::OutdatedPortInUse`], and changes nothing, if there is an attachment: its node could
+    /// never find the volume again.
+    fn close_outdated_port(&self) -> Result<(), TargetError>;
+
     /// Opens the storage port without exporting anything. Changes nothing if it is open already.
     ///
     /// The caller has put the firewall in place before.
@@ -353,6 +374,11 @@ mod fake {
     }
 
     impl Target for FakeTarget {
+        /// It is never open with other settings, because it has none.
+        fn close_outdated_port(&self) -> Result<(), TargetError> {
+            Ok(())
+        }
+
         fn open_port(&self) -> Result<(), TargetError> {
             let mut kernel = self.kernel();
             kernel.step("open", "the port")?;

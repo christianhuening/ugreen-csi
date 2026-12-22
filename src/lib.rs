@@ -11,6 +11,8 @@ pub mod process;
 pub mod publish_context;
 pub mod serve;
 pub mod sys;
+#[cfg(test)]
+mod test_log;
 pub mod volume_size;
 
 /// Code generated from the files in `proto/`.

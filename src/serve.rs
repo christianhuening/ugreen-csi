@@ -1,8 +1,8 @@
 //! Serves gRPC on a unix socket.
 
-use std::fs;
+use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -29,17 +29,54 @@ pub async fn on_unix_socket(
     routes: Routes,
     stop: impl Future<Output = ()>,
 ) -> Result<(), ServeError> {
-    let listen_error = |source| ServeError::Listen {
-        socket: socket.to_path_buf(),
-        source,
-    };
+    let listener = listen(socket).map_err(listen_error(socket))?;
+    serve(socket, listener, routes, stop).await
+}
+
+/// Like [`on_unix_socket`], but only the user of this process and root can connect. Creates the socket's directory if
+/// it is missing.
+pub async fn on_private_unix_socket(
+    socket: &Path,
+    routes: Routes,
+    stop: impl Future<Output = ()>,
+) -> Result<(), ServeError> {
+    let listener = listen_privately(socket).map_err(listen_error(socket))?;
+    serve(socket, listener, routes, stop).await
+}
+
+fn listen_error(socket: &Path) -> impl FnOnce(io::Error) -> ServeError {
+    let socket = socket.to_path_buf();
+    move |source| ServeError::Listen { socket, source }
+}
+
+fn listen_privately(socket: &Path) -> io::Result<UnixListener> {
+    if let Some(directory) = socket.parent() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+    }
+    let listener = listen(socket)?;
+    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn listen(socket: &Path) -> io::Result<UnixListener> {
     // The socket of an earlier run outlives a restart of the container. Any other file stays, and `bind`
     // then fails.
     let left_over = fs::symlink_metadata(socket).is_ok_and(|found| found.file_type().is_socket());
     if left_over {
-        fs::remove_file(socket).map_err(listen_error)?;
+        fs::remove_file(socket)?;
     }
-    let listener = UnixListener::bind(socket).map_err(listen_error)?;
+    UnixListener::bind(socket)
+}
+
+async fn serve(
+    socket: &Path,
+    listener: UnixListener,
+    routes: Routes,
+    stop: impl Future<Output = ()>,
+) -> Result<(), ServeError> {
     Server::builder()
         .add_routes(routes)
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), stop)
@@ -104,6 +141,24 @@ mod tests {
             served.unwrap();
             assert!(socket.exists());
         }
+    }
+
+    #[tokio::test]
+    async fn private_socket_belongs_to_its_user_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("ugreen-csi/agent.sock");
+        let routes = Routes::new(IdentityServer::new(IdentityService::always_ready()));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let calling = async {
+            let mut client = IdentityClient::new(connect_when_ready(&socket).await);
+            client.probe(ProbeRequest {}).await.unwrap();
+        };
+        tokio::select! {
+            served = on_private_unix_socket(&socket, routes, std::future::pending()) => served.unwrap(),
+            () = calling => {}
+        }
+        assert_eq!(mode(&socket), 0o600);
+        assert_eq!(mode(socket.parent().unwrap()), 0o700);
     }
 
     #[tokio::test]

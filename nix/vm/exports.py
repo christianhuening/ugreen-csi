@@ -39,8 +39,37 @@ def target_tool(arguments: str) -> str:
     return within_5_seconds(nas, f"target-tool {storage_address} {arguments}").strip()
 
 
-class Export:
-    """One volume for one node, for one attachment. The node is the machine that connects to it."""
+class Connection:
+    """What a node needs to connect to an export. The node is the machine that connects."""
+
+    node: BaseMachine
+    nqn: str
+    host_nqn: str
+    host_id: str
+
+    def connect_command(self) -> str:
+        return (
+            f"nvme connect --transport=tcp --traddr={storage_address} --trsvcid=4420"
+            f" --nqn={self.nqn} --hostnqn={self.host_nqn} --hostid={self.host_id}"
+            " --ctrl-loss-tmo=-1 --reconnect-delay=5 --nr-io-queues=4"
+        )
+
+    def connect(self) -> str:
+        """Connects the node and returns the name of its disk."""
+        within_5_seconds(self.node, self.connect_command())
+        # The kernel looks for the disk only after the connection stands.
+        find_disk = (
+            f"cd $(dirname $(grep --files-with-matches --line-regexp {self.nqn}"
+            " /sys/class/nvme-subsystem/*/subsysnqn)) && ls -d nvme*n*"
+        )
+        return self.node.wait_until_succeeds(find_disk, timeout=SOON).strip()
+
+    def disconnect(self) -> None:
+        within_5_seconds(self.node, f"nvme disconnect --nqn={self.nqn}")
+
+
+class Export(Connection):
+    """One volume for one node, for one attachment."""
 
     def __init__(
         self, volume: str, generation: int, node: BaseMachine, file: str
@@ -62,26 +91,6 @@ class Export:
 
     def checksum(self) -> str:
         return nas.succeed(f"sha256sum {self.file}").split()[0]
-
-    def connect_command(self) -> str:
-        return (
-            f"nvme connect --transport=tcp --traddr={storage_address} --trsvcid=4420"
-            f" --nqn={self.nqn} --hostnqn={self.host_nqn} --hostid={self.host_id}"
-            " --ctrl-loss-tmo=-1 --reconnect-delay=5 --nr-io-queues=4"
-        )
-
-    def connect(self) -> str:
-        """Connects the node and returns the name of its disk."""
-        within_5_seconds(self.node, self.connect_command())
-        # The kernel looks for the disk only after the connection stands.
-        find_disk = (
-            f"cd $(dirname $(grep --files-with-matches --line-regexp {self.nqn}"
-            " /sys/class/nvme-subsystem/*/subsysnqn)) && ls -d nvme*n*"
-        )
-        return self.node.wait_until_succeeds(find_disk, timeout=SOON).strip()
-
-    def disconnect(self) -> None:
-        within_5_seconds(self.node, f"nvme disconnect --nqn={self.nqn}")
 
 
 # Fills the first 32 MiB of a disk with new random data again and again, four writes at a time.

@@ -1,7 +1,8 @@
 //! The directory on the NAS that holds the volumes.
 //!
 //! ```text
-//! <root>/marker.json                             the agent's instance ID
+//! <root>/agent.lock                              created first by `agent init`, see `lock.rs`
+//! <root>/marker.json                             the agent's instance ID, written last by `agent init`
 //! <root>/spare                                   space for records on a full NAS volume
 //! <root>/volumes/<volume id>/data.img            the disk
 //! <root>/volumes/<volume id>/volume.json         its record
@@ -32,6 +33,7 @@
 //! The caller makes sure that two calls for one volume never overlap. Calls for different volumes may.
 
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -45,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use super::lock::LOCK_FILE;
 use super::record::{self, FormatVersion, RecordError, VolumeRecord};
 use super::step_hook::StepHook;
 use crate::names::{InstanceId, VolumeId};
@@ -94,6 +97,22 @@ pub enum FilesError {
     MarkerUnsupported { path: PathBuf, found: u32 },
     #[error("{} is already in use for something else", .path.display())]
     DirectoryInUse { path: PathBuf },
+    #[error(
+        "{} belongs to the user with the ID {owner}, who could replace the settings and keys of the agent in it. Give \
+         it to the user of the agent: chown {user} {}",
+        .path.display(), .path.display()
+    )]
+    ForeignOwner {
+        path: PathBuf,
+        owner: u32,
+        user: u32,
+    },
+    #[error(
+        "everybody who may write to {} could replace the settings and keys of the agent in it. Allow that to nobody \
+         else: chmod 700 {}",
+        .path.display(), .path.display()
+    )]
+    WritableByOthers { path: PathBuf },
     #[error(
         "{} has the name of the agent's spare file, but does not belong to this agent. Move it away",
         .path.display()
@@ -175,7 +194,7 @@ pub(crate) struct FreeSpaceMargin {
 }
 
 impl FreeSpaceMargin {
-    const STANDARD: Self = Self {
+    pub(crate) const STANDARD: Self = Self {
         percent: 5,
         bytes: 50 * GIBIBYTE,
     };
@@ -183,6 +202,27 @@ impl FreeSpaceMargin {
     fn bytes_of(self, file_system_bytes: u64) -> u64 {
         (file_system_bytes / 100 * self.percent).max(self.bytes)
     }
+}
+
+/// For messages about "the NAS volume".
+impl fmt::Display for FreeSpaceMargin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { percent, bytes } = self;
+        let gibibytes = bytes / GIBIBYTE;
+        write!(
+            formatter,
+            "{percent} percent of it or {gibibytes} GiB, whichever is larger,"
+        )
+    }
+}
+
+/// The space of the NAS volume that holds the volume directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Space {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    /// How much of the free space volumes may still take. The rest has to stay free.
+    pub available_bytes: u64,
 }
 
 /// Reserves a range of a file, given by its offset and its length.
@@ -220,7 +260,7 @@ impl VolumeFiles {
     }
 
     fn open_with(root: &Path, reserve: ReserveSpace) -> Result<(Self, InstanceId), FilesError> {
-        let instance = read_marker(&root.join(MARKER_FILE))?;
+        let instance = Self::instance(root)?;
         let volumes_directory = root.join(VOLUMES_DIRECTORY);
         // Fails early if it is missing. An agent without it would report that there are no volumes.
         require_readable(&volumes_directory)?;
@@ -241,13 +281,39 @@ impl VolumeFiles {
         Ok((files, instance))
     }
 
-    /// Prepares the directory for a new agent and draws its instance ID. Only for `agent init`.
-    pub fn initialise(root: &Path) -> Result<InstanceId, FilesError> {
+    /// Reads the instance ID of the agent that owns the directory, and changes nothing.
+    pub fn instance(root: &Path) -> Result<InstanceId, FilesError> {
+        read_marker(&root.join(MARKER_FILE))
+    }
+
+    /// The first step of `agent init`: creates the directory if it is missing, and keeps everybody else out of it.
+    /// Refuses, and changes nothing, if the directory belongs to an agent or is in use for something else. The lock
+    /// file, which `agent init` creates next, tells an interrupted `agent init` from something else.
+    pub fn prepare(root: &Path) -> Result<(), FilesError> {
         let marker_path = root.join(MARKER_FILE);
         if exists(&marker_path)? {
             return Err(FilesError::MarkerExists { path: marker_path });
         }
         make_private_directory(root)?;
+        if !is_empty(root)? && !exists(&root.join(LOCK_FILE))? {
+            return Err(FilesError::DirectoryInUse {
+                path: root.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Prepares the directory for a new agent and draws its instance ID. Only for `agent init`.
+    ///
+    /// `write_other_files` creates what else belongs to an agent. It runs when nothing is in the way any more, and
+    /// before the marker is written. So a directory with a marker is always complete, and after an interruption
+    /// everything can be repeated.
+    pub fn initialise_with(
+        root: &Path,
+        write_other_files: impl FnOnce() -> Result<(), FilesError>,
+    ) -> Result<InstanceId, FilesError> {
+        Self::prepare(root)?;
+        let marker_path = root.join(MARKER_FILE);
         let volumes_directory = root.join(VOLUMES_DIRECTORY);
         make_private_directory(&volumes_directory)?;
         // Volumes that lost their marker. With a new instance ID nobody would find them any more.
@@ -261,6 +327,7 @@ impl VolumeFiles {
         if exists(&spare_path)? {
             return Err(FilesError::SpareNameTaken { path: spare_path });
         }
+        write_other_files()?;
         let marker = Marker {
             format_version: MARKER_FORMAT_VERSION,
             instance_id: InstanceId(Uuid::new_v4()),
@@ -268,9 +335,15 @@ impl VolumeFiles {
         // The last step, because the marker says that everything is there.
         serde_json::to_vec_pretty(&marker)
             .map_err(io::Error::from)
-            .and_then(|content| record::replace_file(root, MARKER_FILE, &content))
-            .map_err(system_error("write", &marker_path))?;
+            .map_err(system_error("write", &marker_path))
+            .and_then(|content| write_file(root, MARKER_FILE, &content))?;
         Ok(marker.instance_id)
+    }
+
+    /// Prepares a directory in which nothing but the volumes matters.
+    #[cfg(test)]
+    pub(super) fn initialise(root: &Path) -> Result<InstanceId, FilesError> {
+        Self::initialise_with(root, || Ok(()))
     }
 
     /// All volumes, also those whose record cannot be used. Never a part of them: if the directory cannot be
@@ -534,8 +607,8 @@ impl VolumeFiles {
             .around("remove the files", || remove_directory(&unfinished))
     }
 
-    /// How many bytes volumes may still take: the free space without the part that has to stay free.
-    pub fn free_after_margin(&self) -> Result<u64, FilesError> {
+    /// How much space the NAS volume has.
+    pub fn space(&self) -> Result<Space, FilesError> {
         let file_system = rustix::fs::statvfs(&self.volumes_directory)
             .map_err(io::Error::from)
             .map_err(system_error(
@@ -544,7 +617,11 @@ impl VolumeFiles {
             ))?;
         let total_bytes = file_system.f_blocks * file_system.f_frsize;
         let free_bytes = file_system.f_bavail * file_system.f_frsize;
-        Ok(free_bytes.saturating_sub(self.margin.bytes_of(total_bytes)))
+        Ok(Space {
+            total_bytes,
+            free_bytes,
+            available_bytes: free_bytes.saturating_sub(self.margin.bytes_of(total_bytes)),
+        })
     }
 
     /// Removes what interrupted creations and deletions have left. Only while no other call is running, so at
@@ -744,7 +821,7 @@ impl VolumeFiles {
     }
 
     fn require_space(&self, needed_bytes: u64) -> Result<(), FilesError> {
-        let available_bytes = self.free_after_margin()?;
+        let available_bytes = self.space()?.available_bytes;
         if needed_bytes > available_bytes {
             return Err(FilesError::NoSpace {
                 needed_bytes,
@@ -766,7 +843,7 @@ impl VolumeFiles {
             Ok(()) => Ok(()),
             Err(Errno::NOSPC | Errno::DQUOT) => Err(FilesError::NoSpace {
                 needed_bytes: length,
-                available_bytes: self.free_after_margin()?,
+                available_bytes: self.space()?.available_bytes,
             }),
             Err(Errno::OPNOTSUPP) => Err(FilesError::ReservationUnsupported {
                 path: data_path.to_path_buf(),
@@ -831,7 +908,7 @@ fn is_lack_of_space(error: &io::Error) -> bool {
 }
 
 /// Says why a record could not be stored in a directory.
-fn store_error(directory: &Path) -> impl FnOnce(io::Error) -> FilesError {
+pub(super) fn store_error(directory: &Path) -> impl FnOnce(io::Error) -> FilesError {
     let path = directory.to_path_buf();
     move |error| {
         if is_lack_of_space(&error) {
@@ -850,6 +927,12 @@ fn system_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> 
         path,
         source,
     }
+}
+
+/// Creates a file that only its owner can read, or replaces it. Afterwards it is safely on disk.
+pub(super) fn write_file(directory: &Path, name: &str, content: &[u8]) -> Result<(), FilesError> {
+    record::replace_file(directory, name, content)
+        .map_err(system_error("write", &directory.join(name)))
 }
 
 fn read_marker(path: &Path) -> Result<InstanceId, FilesError> {
@@ -916,18 +999,16 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
-/// Creates a directory that only its owner can enter, or takes one that is there. Leaves a directory alone that
-/// others may be using, for example a whole NAS volume that was given by mistake.
-fn make_private_directory(path: &Path) -> Result<(), FilesError> {
+/// Creates a directory that only the user of this process can enter, or takes one that is there. Leaves a directory
+/// alone that others may be using, for example a whole NAS volume that was given by mistake.
+pub(super) fn make_private_directory(path: &Path) -> Result<(), FilesError> {
     match create_private_directory(path) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         result => return result.map_err(system_error("create", path)),
     }
-    let mode = fs::metadata(path)
-        .map_err(system_error("look at", path))?
-        .permissions()
-        .mode();
-    if mode & 0o777 == 0o700 {
+    let metadata = fs::metadata(path).map_err(system_error("look at", path))?;
+    require_owner(path, &metadata, current_user())?;
+    if metadata.mode() & 0o777 == 0o700 {
         return Ok(());
     }
     if !is_empty(path)? {
@@ -937,6 +1018,37 @@ fn make_private_directory(path: &Path) -> Result<(), FilesError> {
     }
     fs::set_permissions(path, Permissions::from_mode(0o700))
         .map_err(system_error("change the mode of", path))
+}
+
+/// Makes sure that nobody but the user of this process can replace what is in a directory. Whoever owns a directory
+/// or may write to it can rename everything in it, and put something else in its place.
+///
+/// More than that is not checked here: the files in it are private themselves.
+pub(super) fn require_own_directory(path: &Path) -> Result<(), FilesError> {
+    let metadata = fs::metadata(path).map_err(system_error("look at", path))?;
+    require_owner(path, &metadata, current_user())?;
+    if metadata.mode() & 0o022 != 0 {
+        return Err(FilesError::WritableByOthers {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn require_owner(path: &Path, metadata: &fs::Metadata, user: u32) -> Result<(), FilesError> {
+    let owner = metadata.uid();
+    if owner == user {
+        return Ok(());
+    }
+    Err(FilesError::ForeignOwner {
+        path: path.to_path_buf(),
+        owner,
+        user,
+    })
+}
+
+fn current_user() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 /// Removes a directory with its content, if it exists. Never follows a link out of it.
@@ -1374,11 +1486,34 @@ mod tests {
         assert_eq!(mode(shared.path()), 0o755);
     }
 
+    #[test]
+    fn directory_that_somebody_else_can_change_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        for (mode, is_accepted) in [
+            (0o700, true),
+            (0o755, true),
+            (0o770, false),
+            (0o702, false),
+            (0o1777, false),
+        ] {
+            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+            assert_eq!(require_own_directory(path).is_ok(), is_accepted, "{mode:o}");
+        }
+        let metadata = fs::metadata(path).unwrap();
+        let owner = metadata.uid();
+        require_owner(path, &metadata, owner).unwrap();
+        let error = require_owner(path, &metadata, owner + 1).unwrap_err();
+        let remedy = format!("chown {} {}", owner + 1, path.display());
+        assert!(error.to_string().ends_with(&remedy), "{error}");
+    }
+
     /// Even a small one: later nobody could tell that it is not the agent's.
     #[test]
     fn initialise_refuses_a_file_with_the_name_of_the_spare() {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), Permissions::from_mode(0o700)).unwrap();
+        fs::write(directory.path().join("agent.lock"), "").unwrap();
         let spare_path = directory.path().join("spare");
         fs::write(&spare_path, "somebody's data").unwrap();
 
@@ -1387,7 +1522,10 @@ mod tests {
             matches!(&error, FilesError::SpareNameTaken { path } if *path == spare_path),
             "{error}"
         );
-        assert_eq!(entries(directory.path()), ["spare", "volumes"]);
+        assert_eq!(
+            entries(directory.path()),
+            ["agent.lock", "spare", "volumes"]
+        );
         assert_eq!(fs::read(&spare_path).unwrap(), b"somebody's data");
 
         fs::remove_file(&spare_path).unwrap();
@@ -1398,10 +1536,12 @@ mod tests {
     fn initialise_refuses_volumes_that_lost_their_marker() {
         let agent = TestAgent::new();
         agent.created("pvc-1", 16 * MEBIBYTE);
-        fs::remove_file(agent.directory.path().join("marker.json")).unwrap();
-        let error = VolumeFiles::initialise(agent.directory.path()).unwrap_err();
+        let root = agent.directory.path();
+        fs::remove_file(root.join("marker.json")).unwrap();
+        fs::write(root.join("agent.lock"), "").unwrap();
+        let error = VolumeFiles::initialise(root).unwrap_err();
         assert!(
-            matches!(error, FilesError::DirectoryInUse { .. }),
+            matches!(&error, FilesError::DirectoryInUse { path } if *path == root.join("volumes")),
             "{error}"
         );
     }
@@ -1410,10 +1550,32 @@ mod tests {
     fn initialise_can_be_repeated_after_an_interruption() {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), Permissions::from_mode(0o700)).unwrap();
+        fs::write(directory.path().join("agent.lock"), "").unwrap();
         fs::create_dir(directory.path().join("volumes")).unwrap();
         fs::write(directory.path().join("marker.json.new"), "{").unwrap();
         VolumeFiles::initialise(directory.path()).unwrap();
         VolumeFiles::open(directory.path()).unwrap();
+    }
+
+    /// Otherwise the agent would take an unfinished directory for its own.
+    #[test]
+    fn marker_is_written_after_everything_else() {
+        let root = tempfile::tempdir().unwrap();
+        let marker_path = root.path().join("marker.json");
+        let error = VolumeFiles::initialise_with(root.path(), || {
+            assert!(!marker_path.exists());
+            write_file(&root.path().join("missing"), "file", b"")
+        })
+        .unwrap_err();
+        assert!(matches!(error, FilesError::System { .. }), "{error}");
+        assert!(!marker_path.exists());
+
+        // `agent init` holds the lock all the time.
+        fs::write(root.path().join("agent.lock"), "").unwrap();
+        VolumeFiles::initialise_with(root.path(), || write_file(root.path(), "file", b"content"))
+            .unwrap();
+        assert_eq!(fs::read(root.path().join("file")).unwrap(), b"content");
+        VolumeFiles::open(root.path()).unwrap();
     }
 
     #[test]
@@ -1589,10 +1751,10 @@ mod tests {
     #[test]
     fn margin_is_taken_from_the_free_space() {
         let mut agent = TestAgent::new();
-        let free = agent.files.free_after_margin().unwrap();
+        let free = agent.files.space().unwrap().available_bytes;
         assert!(free > 0);
         agent.files.margin.percent = 100;
-        assert_eq!(agent.files.free_after_margin().unwrap(), 0);
+        assert_eq!(agent.files.space().unwrap().available_bytes, 0);
     }
 
     /// Otherwise two volumes that are created at the same time could both take the last free space.

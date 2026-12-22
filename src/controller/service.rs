@@ -377,12 +377,12 @@ mod tests {
 
     use super::*;
     use crate::controller::fake_agent::{INSTANCE, ReservedAddress, RunningAgent, client_of};
-    use crate::controller::test_log;
     use crate::names;
     use crate::proto::csi::volume_capability::{
         AccessMode, AccessType, BlockVolume, MountVolume, access_mode::Mode,
     };
     use crate::proto::csi::{TopologyRequirement, VolumeCapability, VolumeContentSource};
+    use crate::test_log;
 
     const MEBIBYTE: i64 = 1024 * 1024;
 

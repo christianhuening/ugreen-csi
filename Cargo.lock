@@ -1604,6 +1604,7 @@ dependencies = [
  "protox",
  "rcgen",
  "rustix",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",

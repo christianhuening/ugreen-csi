@@ -40,15 +40,15 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn pass(name: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn pass(name: &'static str, message: impl Into<String>) -> Self {
         Self::new(name, Level::Pass, message)
     }
 
-    fn warn(name: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn warn(name: &'static str, message: impl Into<String>) -> Self {
         Self::new(name, Level::Warn, message)
     }
 
-    fn fail(name: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn fail(name: &'static str, message: impl Into<String>) -> Self {
         Self::new(name, Level::Fail, message)
     }
 
@@ -313,12 +313,7 @@ async fn check_firewall(settings: &AgentSettings) -> Finding {
         }
         Firewall::Managed => {}
     }
-    let table = nft::agent_table(
-        settings.storage_address,
-        settings.nvme_port,
-        settings.agent_port,
-        &settings.allowed_clients,
-    );
+    let table = settings.firewall_table();
     let is_applied = match nft::is_applied(&table).await {
         Ok(false) => nft::check(&table).await.map(|()| false),
         result => result,
@@ -335,8 +330,9 @@ fn protected_ports(settings: &AgentSettings) -> String {
 
 /// `is_applied` is an error if the kernel would not even take the table.
 ///
-/// A missing table is no failure, because the agent applies it only after the start checks. But the ports may
-/// be open already: the kernel keeps exporting while the agent restarts, and `agent status` runs at any time.
+/// A missing or outdated table is no failure, because the agent applies it only after the start checks. But the
+/// ports may be open already: the kernel keeps exporting while the agent restarts, and `agent status` runs at any
+/// time.
 fn judge_firewall(
     settings: &AgentSettings,
     table: &TableSpec,
@@ -365,9 +361,9 @@ fn judge_firewall(
         Ok(false) => Finding::warn(
             FIREWALL,
             format!(
-                "the table {} is not in place. The agent applies it when it starts and when it finds it \
-                 missing. If {ports} are already open, everybody in the network can reach them until \
-                 then{ignored}",
+                "the table {} is missing or differs from agent.toml. The agent applies it when it starts and \
+                 whenever it finds that. If {ports} are already open, others than the allowed clients may reach \
+                 them until then{ignored}",
                 table.name
             ),
         ),
@@ -503,23 +499,18 @@ mod tests {
                 .collect(),
             firewall: Firewall::Managed,
         };
-        let table = nft::agent_table(
-            settings.storage_address,
-            settings.nvme_port,
-            settings.agent_port,
-            &settings.allowed_clients,
-        );
-        judge_firewall(&settings, &table, is_applied)
+        judge_firewall(&settings, &settings.firewall_table(), is_applied)
     }
 
     /// `agent status` shows the checks while the ports are open, so the text must not claim that they are closed.
+    /// Nobody has looked whether there is no table at all or another one, so the text names both.
     #[test]
-    fn missing_table_is_reported_as_a_danger_to_open_ports() {
+    fn missing_or_outdated_table_is_reported_as_a_danger_to_open_ports() {
         let finding = judge_firewall_for(&["192.0.2.11/32"], Ok(false));
         assert_eq!(finding.level, Level::Warn);
         for expected in [
-            "ugreen_csi_agent",
-            "If ports 4420 and 7420 of 192.0.2.10 are already open, everybody",
+            "ugreen_csi_agent is missing or differs from agent.toml",
+            "If ports 4420 and 7420 of 192.0.2.10 are already open, others than the allowed clients",
         ] {
             assert!(finding.message.contains(expected), "{}", finding.message);
         }

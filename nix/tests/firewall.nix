@@ -319,11 +319,17 @@ in
                 "firewall": "Warn",
             },
         )
-        t.assertIn("everybody in the network can reach them", findings["firewall"][1])
+        t.assertIn("others than the allowed clients may reach them", findings["firewall"][1])
         t.assertEqual(nas.succeed("nft list ruleset"), "")
         nas.succeed("test -d /sys/kernel/config/nvmet/subsystems", "test -d /sys/module/nvmet_tcp")
         nas.succeed(f"firewall-tool apply agent {DIRECTORY}")
         t.assertEqual({level for level, _ in check_nas().values()}, {"Pass"})
+
+    with subtest("the start checks notice a table that does not fit agent.toml"):
+        write_settings(NAS_ADDRESS, [SECOND_CLIENT_ADDRESS])
+        level, message = check_nas()["firewall"]
+        t.assertEqual(level, "Warn")
+        t.assertIn("differs from agent.toml", message)
 
     with subtest("the start checks name clients that the firewall ignores"):
         allow(NAS_ADDRESS, [CLIENT_ADDRESS, CLIENT_IPV6_ADDRESS])

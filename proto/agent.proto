@@ -90,7 +90,7 @@ message GetStatusResponse {
   string agent_version = 1;
   string instance_id = 2;
   repeated Check checks = 3;
-  // Size and free space of the NAS volume that holds the volume directory.
+  // Size and free space of the NAS volume that holds the volume directory. Both are 0 if they are not known.
   uint64 total_bytes = 4;
   uint64 free_bytes = 5;
 }
@@ -101,6 +101,8 @@ message Check {
   bool passed = 2;
   // What was found, and if the check failed, what is missing.
   string message = 3;
+  // The check has passed, but the owner should read the message.
+  bool warning = 4;
 }
 
 enum VolumeState {

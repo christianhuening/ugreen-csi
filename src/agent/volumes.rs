@@ -37,12 +37,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use thiserror::Error;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::files::{FilesError, VolumeFiles};
+use super::files::{FilesError, FreeSpaceMargin, Space, VolumeFiles};
 use super::record::{
     AgentDetachReason, Attachment, ClaimReference, FORMAT_VERSION, Interrupted, RecordError,
     VolumeRecord, VolumeState,
@@ -64,6 +64,9 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 /// Kubernetes asks again. Otherwise it would never do so if the first answer got lost.
 const ANSWERS_BEFORE_REPORT: u8 = 3;
 
+/// Why no volume may be attached at the moment, or `None` if nothing speaks against it.
+pub type Obstacle = watch::Receiver<Option<String>>;
+
 /// What the agent needs to manage its volumes.
 pub struct VolumesSettings<T, F> {
     files: VolumeFiles,
@@ -71,6 +74,7 @@ pub struct VolumesSettings<T, F> {
     target: T,
     fencer: F,
     boot_id: Uuid,
+    obstacle: Obstacle,
     answer_limit: Duration,
     now: fn() -> SystemTime,
     steps: StepHook,
@@ -85,6 +89,7 @@ impl<T: Target, F: Fencer> VolumesSettings<T, F> {
         target: T,
         fencer: F,
         boot_id: Uuid,
+        obstacle: Obstacle,
     ) -> Self {
         Self {
             files,
@@ -92,6 +97,7 @@ impl<T: Target, F: Fencer> VolumesSettings<T, F> {
             target,
             fencer,
             boot_id,
+            obstacle,
             answer_limit: ANSWER_LIMIT,
             now: SystemTime::now,
             steps: StepHook::default(),
@@ -162,8 +168,17 @@ pub enum AgentError {
     InUse { node: String },
     #[error("an earlier operation on the volume has not finished yet")]
     Busy,
-    #[error("the NAS volume is too full: volumes can take only {available} more bytes")]
+    #[error(
+        "the NAS volume is too full: volumes can take only {available} more bytes, because {} have to stay free",
+        FreeSpaceMargin::STANDARD
+    )]
     NoSpace { available: u64 },
+    /// Not even a record fits. The text comes from [`FilesError::NoSpaceForRecord`].
+    #[error("{0}")]
+    NoSpaceForRecord(String),
+    /// See [`Obstacle`].
+    #[error("the agent attaches no volumes at the moment: {0}")]
+    Obstacle(String),
     #[error(
         "the volume is not fenced: a disk of the NAS does not answer, and the node may still write. It stays \
          locked until the disk answers or the NAS restarts"
@@ -175,12 +190,16 @@ pub enum AgentError {
          ugreen-csi agent accept-write-loss {0}"
     )]
     WriteBackFailed(VolumeId),
+    /// Only from [`Volumes::accept_write_loss`].
+    #[error("volume {0} is not locked, so nothing was changed")]
+    NotLocked(VolumeId),
     #[error("cannot use the volume's data: {0}")]
     BackingFile(String),
     #[error("cannot use the volume's record: {0}")]
     DamagedRecord(String),
     #[error(
-        "the kernel exports volumes of another agent, with the instance ID {0}. Only one agent can run on a NAS"
+        "the kernel exports volumes of another agent, with the instance ID {0}. Only one agent can run on a NAS. \
+         Remove this one to keep the other one. Or stop the other one and restart the NAS, which ends its exports"
     )]
     ForeignInstance(InstanceId),
     #[error("{0}")]
@@ -198,7 +217,7 @@ impl From<FilesError> for AgentError {
             };
         }
         if matches!(error, FilesError::NoSpaceForRecord { .. }) {
-            return Self::NoSpace { available: 0 };
+            return Self::NoSpaceForRecord(error.to_string());
         }
         if matches!(error, FilesError::DataFile { .. }) {
             return Self::BackingFile(error.to_string());
@@ -223,6 +242,7 @@ pub struct Volumes<T, F> {
     fencer: F,
     instance: InstanceId,
     boot_id: Uuid,
+    obstacle: Obstacle,
     answer_limit: Duration,
     now: fn() -> SystemTime,
     steps: StepHook,
@@ -286,6 +306,7 @@ impl<T: Target, F: Fencer> Volumes<T, F> {
             fencer: settings.fencer,
             instance: settings.instance,
             boot_id: settings.boot_id,
+            obstacle: settings.obstacle,
             answer_limit: settings.answer_limit,
             now: settings.now,
             steps: settings.steps,
@@ -335,12 +356,13 @@ impl<T: Target, F: Fencer> Volumes<T, F> {
     }
 
     /// Exports a volume for one node, or returns the data of the existing export for this node. `node` must not be
-    /// empty.
+    /// empty. Refuses while there is an [`Obstacle`].
     pub async fn attach(
         self: &Arc<Self>,
         id: VolumeId,
         node: &str,
     ) -> Result<AttachmentView, AgentError> {
+        self.require_no_obstacle()?;
         let node = node.to_string();
         self.run(self.known_volume(id)?, |operation| operation.attach(node))
             .await
@@ -359,7 +381,7 @@ impl<T: Target, F: Fencer> Volumes<T, F> {
     }
 
     /// Unlocks a volume after [`AgentError::WriteBackFailed`], for the owner. The volume then holds what is on the
-    /// NAS's disk. Changes nothing if it was not locked.
+    /// NAS's disk. Changes nothing and fails with [`AgentError::NotLocked`] if it is not locked.
     pub async fn accept_write_loss(self: &Arc<Self>, id: VolumeId) -> Result<(), AgentError> {
         self.run(self.known_volume(id)?, Operation::accept_write_loss)
             .await
@@ -407,6 +429,11 @@ impl<T: Target, F: Fencer> Volumes<T, F> {
         tokio::time::timeout_at(deadline, check)
             .await
             .map_err(no_answer)?
+    }
+
+    /// How much space the NAS volume has. Blocks, and can wait for a disk.
+    pub fn space(&self) -> Result<Space, AgentError> {
+        Ok(self.files.space()?)
     }
 
     /// For opening the port and looking at it. Exports belong to the volumes, so nobody else may change them. All
@@ -506,6 +533,13 @@ impl<T: Target, F: Fencer> Volumes<T, F> {
             tracing::error!("volume {}: {error}", volume.id);
         }
         AgentError::Internal(format!("the operation has crashed: {crash}"))
+    }
+
+    fn require_no_obstacle(&self) -> Result<(), AgentError> {
+        match &*self.obstacle.borrow() {
+            Some(obstacle) => Err(AgentError::Obstacle(obstacle.clone())),
+            None => Ok(()),
+        }
     }
 
     fn export_name(&self, volume: VolumeId, attachment: &Attachment) -> ExportName {
@@ -901,8 +935,12 @@ impl<T: Target, F: Fencer> Operation<T, F> {
 
     async fn accept_write_loss(self: Arc<Self>) -> Result<(), AgentError> {
         let record = self.begin_with_record().await?;
-        require_detached(&record)?;
-        self.blocking(|operation| {
+        self.blocking(move |operation| {
+            // First, so that nobody detaches a healthy volume because of this command.
+            if !operation.look_for_write_error()? {
+                return Err(AgentError::NotLocked(operation.volume.id));
+            }
+            require_detached(&record)?;
             operation
                 .agent
                 .files
@@ -1182,6 +1220,8 @@ impl<T: Target, F: Fencer> Operation<T, F> {
             result => result?,
         }
         files.verify(&record)?;
+        // Once more, because the fence before this may have waited for hours. The volume is still `detached`.
+        self.agent.require_no_obstacle()?;
 
         // The halves of a random UUID have fixed bits in different places.
         let (high, low) = Uuid::new_v4().as_u64_pair();
@@ -1299,11 +1339,10 @@ mod tests {
     use tokio::task::JoinSet;
 
     use super::*;
-    use crate::agent::files::FreeSpaceMargin;
     use crate::agent::record;
     use crate::agent::step_hook::Moment;
     use crate::agent::target::{FakeFencer, FakeTarget, Interruption, WriteBackFailure};
-    use crate::controller::test_log;
+    use crate::test_log;
 
     const MEBIBYTE: u64 = 1 << 20;
     const SIZE: u64 = 16 * MEBIBYTE;
@@ -1320,6 +1359,7 @@ mod tests {
         target: FakeTarget,
         fencer: FakeFencer,
         boot_id: Uuid,
+        obstacle: watch::Sender<Option<String>>,
         observer: Observer,
         answer_limit: Duration,
         now: fn() -> SystemTime,
@@ -1345,6 +1385,7 @@ mod tests {
                 fencer: FakeFencer::new(target.clone()),
                 target,
                 boot_id: Uuid::new_v4(),
+                obstacle: watch::Sender::new(None),
                 observer: Observer::default(),
                 answer_limit: LONG,
                 now: SystemTime::now,
@@ -1387,6 +1428,7 @@ mod tests {
                     self.target.clone(),
                     self.fencer.clone(),
                     self.boot_id,
+                    self.obstacle.subscribe(),
                 )
             });
             // In a task of its own, because the observer may end the agent.
@@ -2105,6 +2147,8 @@ mod tests {
             match scenario.run(&nas, &agent, id).await {
                 // The new agent has removed what was left of the volume. The controller takes this for a success.
                 Err(AgentError::NotFound) if matches!(scenario, Scenario::Delete) => {}
+                // The old one has come as far as removing the note.
+                Err(AgentError::NotLocked(_)) if matches!(scenario, Scenario::AcceptWriteLoss) => {}
                 result => result.unwrap(),
             }
             wait_until_idle(&agent).await;
@@ -2718,6 +2762,41 @@ mod tests {
         assert_eq!(nas.record(id).state, VolumeState::Detached);
     }
 
+    /// A fence can end hours after `Attach` was allowed. The firewall may be gone since.
+    #[tokio::test]
+    async fn attach_exports_nothing_if_an_obstacle_has_appeared_during_the_fence() {
+        let mut nas = TestNas::new();
+        let agent = nas.start_agent().await;
+        let id = created(&agent, "pvc-1").await;
+        let old_export = agent.attach(id, "node-1").await.unwrap().export;
+        nas.answer_limit = SHORT;
+        let agent = nas.start_agent().await;
+        nas.target.interrupt_after(0, Interruption::Fail);
+        agent.detach(id, Some("node-1")).await.unwrap_err();
+        wait_until_idle(&agent).await;
+        nas.fencer.hang(id);
+        let refused = agent.attach(id, "node-1").await;
+        assert_eq!(refused, Err(AgentError::NotFenced));
+
+        let reason = "the firewall table is not in place".to_string();
+        nas.obstacle.send_replace(Some(reason.clone()));
+        // A new call does not even wait for the fence.
+        let refused = agent.attach(id, "node-1").await;
+        assert_eq!(refused, Err(AgentError::Obstacle(reason)));
+        // The first one still runs, and finds the obstacle after the fence.
+        nas.fencer.resume(id);
+        wait_until_idle(&agent).await;
+        assert_eq!(nas.exports(), []);
+        assert_eq!(nas.record(id).state, VolumeState::Detached);
+        nas.assert_consistent(&agent).await;
+
+        nas.obstacle.send_replace(None);
+        nas.answer_limit = LONG;
+        let agent = nas.start_agent().await;
+        let export = agent.attach(id, "node-1").await.unwrap().export;
+        assert_eq!(export.generation, old_export.generation.next());
+    }
+
     #[tokio::test]
     async fn repeated_detach_waits_for_the_running_fence() {
         let nas = TestNas::new();
@@ -3250,6 +3329,13 @@ mod tests {
             }
             agent.expand(id, LARGER_SIZE).await.unwrap();
             nas.assert_consistent(&agent).await;
+            // Not while the node goes on writing.
+            assert_eq!(
+                agent.accept_write_loss(id).await,
+                Err(AgentError::InUse {
+                    node: "node-1".to_string()
+                })
+            );
             for agent in [agent, nas.start_agent().await] {
                 agent.detach(id, Some("node-1")).await.unwrap();
                 let refused = agent.attach(id, "node-2").await;
@@ -3264,13 +3350,11 @@ mod tests {
         let nas = TestNas::new();
         let agent = nas.start_agent().await;
         let id = created(&agent, "pvc-1").await;
-        agent.attach(id, "node-1").await.unwrap();
-        assert_eq!(
-            agent.accept_write_loss(id).await,
-            Err(AgentError::InUse {
-                node: "node-1".to_string()
-            })
-        );
+        for _state in ["detached", "attached"] {
+            let refused = agent.accept_write_loss(id).await;
+            assert_eq!(refused, Err(AgentError::NotLocked(id)));
+            agent.attach(id, "node-1").await.unwrap();
+        }
         nas.target.interrupt_after(3, Interruption::Fail);
         agent.detach(id, Some("node-1")).await.unwrap();
 
@@ -3282,11 +3366,11 @@ mod tests {
         assert!(view(&agent, id).await.write_back_failed);
         fs::rename(&elsewhere, nas.data_path(id)).unwrap();
 
-        for _ in 0..2 {
-            agent.accept_write_loss(id).await.unwrap();
-            assert!(!view(&agent, id).await.write_back_failed);
-            assert!(!nas.note_path(id).exists());
-        }
+        agent.accept_write_loss(id).await.unwrap();
+        assert!(!view(&agent, id).await.write_back_failed);
+        assert!(!nas.note_path(id).exists());
+        let repeated = agent.accept_write_loss(id).await;
+        assert_eq!(repeated, Err(AgentError::NotLocked(id)));
         agent.attach(id, "node-2").await.unwrap();
         nas.assert_consistent(&agent).await;
     }

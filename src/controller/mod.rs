@@ -1,13 +1,11 @@
 //! The CSI controller. It translates the calls of the Kubernetes sidecars into calls to the agent on the NAS
 //! and stores nothing.
 
-mod agent_client;
+pub(crate) mod agent_client;
 #[cfg(test)]
 mod fake_agent;
 pub(crate) mod requirements;
 mod service;
-#[cfg(test)]
-pub(crate) mod test_log;
 
 use std::path::Path;
 

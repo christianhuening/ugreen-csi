@@ -13,7 +13,6 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::agent_client::{AgentClient, CALL_LIMIT};
-use super::test_log;
 use crate::names::{ExportName, Generation, InstanceId, host_identity, volume_id};
 use crate::proto::agent::agent_server::{Agent, AgentServer};
 use crate::proto::agent::{
@@ -21,6 +20,7 @@ use crate::proto::agent::{
     DetachRequest, DetachResponse, ExpandVolumeRequest, GetInfoRequest, GetInfoResponse,
     ListVolumesRequest, ListVolumesResponse, NvmeTcp, Volume, VolumeState, attachment::Transport,
 };
+use crate::test_log;
 use crate::volume_size::rounded_size;
 
 pub const INSTANCE: InstanceId =

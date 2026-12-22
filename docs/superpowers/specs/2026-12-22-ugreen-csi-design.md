@@ -633,3 +633,7 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
 13. The plugin completes running work before it ends.
 14. The owner has decided that the driver never gives a volume up by itself, also when its file system has stopped after
     an error. Waiting does not bring the missing data back, but going on could hide that something got lost.
+15. Only one agent can work on a directory. A running agent holds a lock on the file `agent.lock` in it, and a second one
+    ends with exit code 4. Two agents could otherwise cut off each other's nodes.
+16. The agent keeps at most 64 connections to its API. A new one takes the place of the oldest that has not shown a
+    certificate yet. Without the limit, every pod could have stopped the agent's work with silent connections.

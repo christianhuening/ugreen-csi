@@ -91,6 +91,52 @@ impl NvmetTarget {
 }
 
 impl Target for NvmetTarget {
+    fn close_outdated_port(&self) -> Result<(), TargetError> {
+        let configuration = &self.configuration;
+        configuration.check_visible()?;
+        let port = configuration.root.join(PORT);
+        let links = if_present(names_in(&port.join("subsystems")))?.unwrap_or_default();
+        if links.is_empty() {
+            return Ok(());
+        }
+        let mut is_outdated = false;
+        for (attribute, value) in self.port_settings() {
+            is_outdated |= read_attribute(&port.join(attribute))? != *value;
+        }
+        if !is_outdated {
+            return Ok(());
+        }
+        let links = links.iter().map(|link| link.to_string_lossy());
+        let (placeholders, others): (Vec<_>, Vec<_>) = links.partition(|link| is_placeholder(link));
+        let users = others
+            .iter()
+            .filter(|link| link.parse::<ExportName>().is_ok())
+            .count();
+        if users > 0 {
+            let address = read_attribute(&port.join("addr_traddr"))?;
+            let port_number = read_attribute(&port.join("addr_trsvcid"))?;
+            return Err(TargetError::OutdatedPortInUse {
+                expected: format!("{} port {}", self.address, self.port),
+                found: format!(
+                    "{} port {}",
+                    address.to_string_lossy(),
+                    port_number.to_string_lossy()
+                ),
+                users,
+            });
+        }
+        if !others.is_empty() {
+            // Other software uses the port. `open_port` then says so.
+            return Ok(());
+        }
+        // The kernel closes the port with the last link. Another placeholder than this agent's comes from an earlier
+        // `agent init`. If its agent is still running, it had no volume attached either.
+        for placeholder in placeholders {
+            if_present(remove_link(&configuration.port_link(&placeholder)))?;
+        }
+        Ok(())
+    }
+
     fn open_port(&self) -> Result<(), TargetError> {
         let configuration = &self.configuration;
         let placeholder = placeholder_nqn(self.instance);
@@ -418,7 +464,7 @@ fn set_attribute(path: &Path, value: &OsStr) -> Result<(), TargetError> {
 }
 
 /// These tests read trees of ordinary files that look like the kernel's. An ordinary directory does not behave
-/// like configfs, so everything that changes the configuration is tested in the VM tests only.
+/// like configfs, so everything that creates or removes objects of the kernel is tested in the VM tests only.
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
@@ -653,6 +699,83 @@ mod tests {
 
         fs::remove_file(tree.link(&placeholder_nqn(INSTANCE))).unwrap();
         assert!(!tree.target().port_is_open().unwrap());
+    }
+
+    #[test]
+    fn outdated_port_is_closed_only_if_nothing_is_attached_through_it() {
+        let tree = RecordedTree::new();
+        let placeholder = tree.link(&placeholder_nqn(INSTANCE));
+        let export = tree.link(&tree.spec.name.to_string());
+        let with_new_port = NvmetTarget {
+            port: 4421,
+            ..tree.target()
+        };
+        let with_new_address = NvmetTarget {
+            address: "2001:db8:1::10".parse().unwrap(),
+            ..tree.target()
+        };
+
+        for (target, expected) in [
+            (&with_new_port, "192.0.2.10 port 4421"),
+            (&with_new_address, "2001:db8:1::10 port 4420"),
+        ] {
+            let error = target.close_outdated_port().unwrap_err();
+            assert!(
+                matches!(&error, TargetError::OutdatedPortInUse { found, expected: named, users: 1 }
+                    if found == "192.0.2.10 port 4420" && named == expected),
+                "{error}"
+            );
+            assert!(placeholder.is_symlink() && export.is_symlink());
+        }
+
+        fs::remove_file(export).unwrap();
+        tree.target().close_outdated_port().unwrap();
+        assert!(placeholder.is_symlink(), "its settings are right");
+        with_new_port.close_outdated_port().unwrap();
+        assert!(!placeholder.is_symlink());
+        // Closed already, and never opened since the NAS has started.
+        with_new_port.close_outdated_port().unwrap();
+        fs::remove_dir_all(tree.path("ports/1")).unwrap();
+        with_new_port.close_outdated_port().unwrap();
+    }
+
+    /// The owner has started over with `agent init` and then given another port. The NAS has not restarted since.
+    #[test]
+    fn outdated_port_is_closed_although_an_earlier_agent_has_opened_it() {
+        let tree = RecordedTree::new();
+        let earlier_placeholder = tree.link(&placeholder_nqn(OTHER_INSTANCE));
+        tree.add_subsystem(&placeholder_nqn(OTHER_INSTANCE));
+        let with_new_port = NvmetTarget {
+            port: 4421,
+            ..tree.target()
+        };
+        // Only the attachment counts.
+        let error = with_new_port.close_outdated_port().unwrap_err();
+        assert!(
+            matches!(error, TargetError::OutdatedPortInUse { users: 1, .. }),
+            "{error}"
+        );
+        assert!(earlier_placeholder.is_symlink());
+
+        fs::remove_file(tree.link(&tree.spec.name.to_string())).unwrap();
+        fs::remove_file(tree.link(&placeholder_nqn(INSTANCE))).unwrap();
+        with_new_port.close_outdated_port().unwrap();
+        assert!(!earlier_placeholder.is_symlink());
+    }
+
+    #[test]
+    fn link_of_other_software_is_neither_an_attachment_nor_removed() {
+        let tree = RecordedTree::new();
+        fs::remove_file(tree.link(&tree.spec.name.to_string())).unwrap();
+        let foreign_name = "nqn.2014-08.org.nvmexpress:other-software";
+        tree.add_subsystem(foreign_name);
+        let with_new_port = NvmetTarget {
+            port: 4421,
+            ..tree.target()
+        };
+        with_new_port.close_outdated_port().unwrap();
+        assert!(tree.link(foreign_name).is_symlink());
+        assert!(tree.link(&placeholder_nqn(INSTANCE)).is_symlink());
     }
 
     #[test]
