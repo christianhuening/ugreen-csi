@@ -26,6 +26,7 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
       - run: cargo fmt --check
+      # With all features, because the VM tests use programs that are not built otherwise.
       - run: cargo clippy --all-targets --all-features --locked
       - run: cargo test --locked
       - run: cargo deny --locked check

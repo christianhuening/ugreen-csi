@@ -1,9 +1,13 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use ugreen_csi::agent::fence::EXIT_CODE_NOT_WRITTEN_BACK;
+use ugreen_csi::agent::nvmet;
+use ugreen_csi::agent::target::TargetError;
 use ugreen_csi::controller;
+use ugreen_csi::names::ExportName;
 
 /// Block volumes from a UGREEN NAS for Kubernetes (unofficial).
 #[derive(Parser)]
@@ -15,6 +19,9 @@ struct CommandLine {
 
 #[derive(Subcommand)]
 enum Command {
+    /// The agent on the NAS.
+    #[command(subcommand)]
+    Agent(AgentCommand),
     /// Answers the Kubernetes sidecars of the controller.
     Controller {
         /// The unix socket on which the sidecars call.
@@ -23,6 +30,18 @@ enum Command {
         /// The directory with the files `address`, `ca.crt`, `tls.crt` and `tls.key`.
         #[arg(long, value_name = "DIRECTORY")]
         agent_config: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Cuts one export off. Only the agent itself runs this, see src/agent/fence.rs.
+    #[command(hide = true)]
+    FenceWorker {
+        #[arg(long)]
+        name: ExportName,
+        #[arg(long)]
+        file: PathBuf,
     },
 }
 
@@ -35,6 +54,9 @@ async fn main() -> ExitCode {
         .with_target(false)
         .init();
     let result = match command_line.command {
+        Command::Agent(AgentCommand::FenceWorker { name, file }) => {
+            return run_fence_worker(&name, &file);
+        }
         Command::Controller {
             csi_address,
             agent_config,
@@ -46,6 +68,19 @@ async fn main() -> ExitCode {
             tracing::error!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The agent reads the exit code and what is written to standard error.
+fn run_fence_worker(name: &ExportName, backing_file: &Path) -> ExitCode {
+    let Err(error) = nvmet::withdraw(name, backing_file) else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("{error}");
+    if matches!(error, TargetError::NotWrittenBack { .. }) {
+        ExitCode::from(EXIT_CODE_NOT_WRITTEN_BACK)
+    } else {
+        ExitCode::FAILURE
     }
 }
 

@@ -8,11 +8,16 @@ repository = "https://github.com/christianhuening/ugreen-csi"
 publish = false
 
 [features]
-# Programs for the VM tests only. They are not part of the default package.
+# For the VM tests and unit tests only, not part of the default package: programs that call parts of the driver,
+# and a stand-in for the kernel's target.
 test-support = []
 
 [[bin]]
 name = "firewall-tool"
+required-features = ["test-support"]
+
+[[bin]]
+name = "target-tool"
 required-features = ["test-support"]
 
 [dependencies]
@@ -23,7 +28,7 @@ prost-types = "0.14"
 rustix = { version = "1", features = ["fs", "mount", "system"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tonic = { version = "0.14", features = ["tls-ring"] }
