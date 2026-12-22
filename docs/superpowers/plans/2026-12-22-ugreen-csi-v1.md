@@ -33,6 +33,7 @@ behaviour; this plan decides files, names and tests.
 - The node plugin never formats. The agent never writes 0 to a namespace's `enable`.
 - Work on branch `v1`. Commit after every task step that leaves the tests green. Commit messages end with
   `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`.
+- VM tests are run with `scripts/vm-test <name>`, never with `nix build` or `nix flake check`, and without changing system settings.
 - No command searches the whole file system. A single VM test finishes in a few minutes; long suites are split so that
   they can run side by side.
 
@@ -89,14 +90,17 @@ spikes/recovery-chain/    throwaway, removed after task 14 passes
 
 ---
 
-## Stage A: foundation and gates (tasks 2 and 3 run beside task 1)
+**What can run side by side** (each in its own worktree under `.worktrees/`): 1 and 2; after 1: 3, 4, 5, 7, 9 and 10; 6 after 4
+and 5; 8 after 6 and 7; 11 after 10; 12 after 8, 9 and 11; 13 after 8, 9 and 11; 14 after 12 and 13; then 15 and 16.
+
+## Stage A: foundation and gates
 
 ### Task 1: Project skeleton, names, interface
 
 **Files:** Create `Cargo.toml`, `rust-toolchain.toml` (1.99.1 with clippy, rustfmt, musl targets for x86_64 and
 aarch64), `deny.toml`, `build.rs` (protox + tonic-prost-build), `proto/csi.proto` (v1.13.0, unchanged),
-`proto/agent.proto`, `src/{main,lib,names,process}.rs`, `flake.nix`, `nix/package.nix`, `.github/workflows/ci.yml`,
-`.gitignore`. Test: unit tests in `src/names.rs`, `src/process.rs`.
+`proto/agent.proto`, `src/{main,lib,names,process}.rs`, `flake.nix`, `nix/package.nix`, `nix/vm/common.nix`,
+`nix/tests/machines.nix`, `.github/workflows/ci.yml`. Test: unit tests in `src/names.rs`, `src/process.rs`.
 
 **Interfaces, produces:**
 
@@ -137,8 +141,16 @@ pub async fn run(program: &str, arguments: &[&OsStr], limit: Limit) -> Result<Ou
 - [ ] Implement until `cargo test` passes, then `cargo clippy --all-targets`, `cargo fmt --check`, `cargo deny check`.
 - [ ] `flake.nix`: inputs `nixpkgs` (nixos-unstable, revision `23bf3288d87fd6d46b0f2ef6e7050b770839f5d6`) and
   `nixpkgs-nas-kernel` (revision `ae8adccbf558001671fa0c53aa4d7f1d1316cc93`, provides `linux_6_18` = 6.18.15).
-  Outputs: `packages.{x86_64,aarch64}-linux.{default,image}` (static musl), `checks.x86_64-linux.*`, `devShells`.
+  Outputs: `packages.{x86_64,aarch64}-linux.default` (static musl; `image` follows in task 13), `devShells`, and
+  `checks.x86_64-linux.<name>` for every file `nix/tests/<name>.nix`, found by reading the directory, so that later tasks
+  never edit `flake.nix` to add a test.
   `nix build .#default` prints a static binary (`file` says "statically linked").
+- [ ] `nix/vm/common.nix` provides the machines that all VM tests share: `nas` (kernel 6.18.15, a second disk with ext4 on
+  `/volume1`, fixed address) and `client` (current kernel, `nvme_tcp`, `nvme-cli`, fixed address). Check `machines` boots both
+  and asserts kernel versions, the ext4 mount, loadable `nvmet_tcp` and a ping.
+- [ ] `scripts/vm-test <name>...`: builds `checks.x86_64-linux.<name>.driver` and runs it as the current user in a fresh temporary
+  directory, because Nix's build users may not open `/dev/kvm` on every machine (they may not on the development PC). Exit code and
+  log file per test; several names run side by side.
 - [ ] CI: job `rust` (fmt, clippy, test, deny) on every push; job `vm-tests`, a matrix over `checks`, with KVM enabled on
   `ubuntu-latest` as chalkos-k8s does it (udev rule for `/dev/kvm`). Commit, push the branch, CI job `rust` is green.
 
@@ -231,7 +243,9 @@ directories `<root>/volumes/.creating-<volume id>`. Sizes are rounded up to whol
 
 ### Task 5: The kernel target and the fence
 
-**Files:** Create `src/agent/target.rs`, `src/agent/nvmet.rs`, `src/agent/fence.rs`, `nix/tests/nvmet.nix`, `nix/tests/common.nix`.
+**Files:** Create `src/agent/target.rs`, `src/agent/nvmet.rs`, `src/agent/fence.rs`, `src/bin/target-tool.rs` (needs feature
+`test-support`; lets a VM test call `Target` and `Fencer` from the command line), `nix/tests/nvmet.nix`, `nix/tests/nvmet-hang.nix`.
+Modify `src/main.rs`: hidden command `agent fence-worker`.
 
 **Interfaces, produces:**
 
@@ -265,7 +279,7 @@ pub struct FakeTarget;     // cfg(test) or feature "test-support": in memory, ca
   second volume writes without errors during 100 export/withdraw cycles; new size reaches the client; missing backing file fails and creates nothing.
 - [ ] VM test `nvmet-hang`: backing file on a `dm-delay` or suspended device-mapper disk; `fence` returns `StillRunning` after the wait; meanwhile another
   volume can be exported, withdrawn and reconnected within 5 s; after the disk resumes, the retry returns `Fenced`; only one worker process existed.
-- [ ] Implement, run `nix build .#checks.x86_64-linux.nvmet .#checks.x86_64-linux.nvmet-hang -L`, commit.
+- [ ] Implement, run `scripts/vm-test nvmet nvmet-hang`, commit.
 
 ### Task 6: The state machine
 
@@ -282,13 +296,14 @@ impl<T: Target, F: Fencer> Volumes<T, F> {
     pub async fn expand(self: &Arc<Self>, id: VolumeId, size_bytes: u64) -> Result<VolumeView, AgentError>;
     pub async fn attach(self: &Arc<Self>, id: VolumeId, node: &str) -> Result<AttachmentView, AgentError>;
     pub async fn detach(self: &Arc<Self>, id: VolumeId, node: Option<&str>) -> Result<(), AgentError>;
-    pub async fn list(&self) -> Result<Vec<VolumeView>, AgentError>;      // error if any record is unreadable at start-up scan level
+    pub async fn list(&self) -> Result<Vec<VolumeView>, AgentError>;      // a damaged record appears as an entry with `error` set
 }
 pub enum AgentError { NotFound, AlreadyExists, AttachedElsewhere { node: String }, InUse { node: String }, Busy, NoSpace { available: u64 },
     NotFenced, BackingFile(String), DamagedRecord(String), ForeignInstance(InstanceId), Internal(String) }
 ```
 
-Rules beyond the design's text: one damaged record makes that volume return `DamagedRecord` and appear in `list` with `error` set and
+Rules beyond the design's text: `start` stores the new states and starts the fences, but does not wait for a fence that hangs; that
+volume stays `detaching` and the others are served. One damaged record makes that volume return `DamagedRecord` and appear in `list` with `error` set and
 its `reported_node` unknown, so CSI `ListVolumes` returns an error as a whole (design: never a partial list). The answer counter goes
 up after the reply value is built; three answers make `reported_node` visible. `interrupted` is set only by the agent itself and cleared by
 `detach`. `delete` refuses while `interrupted` is set, whoever asks. Every `attach` that creates a new generation first finishes or undoes an
@@ -300,7 +315,7 @@ interrupted growth and calls `restore_reservation`; if that lacks space, it logs
   `node_is_reported_only_after_three_answers_also_across_restart`, `incomplete_export_at_start_is_fenced_and_detached`,
   `complete_export_at_start_is_adopted_untouched`, `own_export_without_record_is_withdrawn`, `foreign_instance_stops_the_start`,
   `not_fenced_volume_cannot_be_attached_until_the_worker_returns_or_the_nas_reboots`, `delete_refuses_interrupted_volume`,
-  `same_create_twice_is_one_volume`, `create_with_other_size_already_exists`, `parallel_calls_get_busy`,
+  `same_create_twice_is_one_volume`, `create_with_other_size_already_exists`, `parallel_calls_get_busy`, `start_does_not_wait_for_a_hanging_fence`,
   `cancelled_call_still_finishes`, `clock_in_the_past_changes_nothing`, `damaged_record_blocks_only_its_volume`.
 - [ ] The interruption test `every_operation_recovers_from_a_stop_at_every_step`: a step hook is called before and after each record write and each
   target call. For create, attach, detach, expand and delete, for every step number, with and without a reboot of `FakeTarget`: stop there, start a new
@@ -310,7 +325,8 @@ interrupted growth and calls `restore_reservation`; if that lacks space, it logs
 
 ### Task 7: Firewall and start checks
 
-**Files:** Create `src/nft.rs`, `src/agent/preflight.rs`, `nix/tests/firewall.nix`.
+**Files:** Create `src/nft.rs`, `src/agent/settings.rs` (`AgentSettings`, format in task 8), `src/agent/preflight.rs`,
+`nix/tests/firewall.nix`.
 
 **Interfaces, produces:**
 
@@ -332,11 +348,11 @@ pub async fn check_nas(settings: &AgentSettings) -> Vec<Finding>;
 
 ### Task 8: The running agent
 
-**Files:** Create `src/agent/{setup,server,admin,settings,mod}.rs`; modify `src/main.rs`. Test: unit tests plus `nix/tests/agent.nix`.
+**Files:** Create `src/agent/{setup,server,admin}.rs`; modify `src/main.rs`, `src/agent/mod.rs`. `src/agent/settings.rs` exists since task 7. Test: unit tests plus `nix/tests/agent.nix`.
 
 **Interfaces, produces:** `agent.toml` with `storage_address`, `nvme_port = 4420`, `agent_port = 7420`, `allowed_clients = []` (addresses or networks), `firewall = "managed"
 | "external"`. Commands: `agent init --directory D --storage-address A --client N...`, `agent run --directory D`, `agent status|volumes|detach <id>|delete <id> [--confirm <id>]`,
-hidden `agent fence-worker`. Admin socket `/run/ugreen-csi/agent.sock`, mode 0600. `init` writes `tls/{ca,agent,controller}.{crt,key}` (mode 0600, 10 years) and
+hidden `agent fence-worker` (from task 5). Admin socket `/run/ugreen-csi/agent.sock`, mode 0600. `init` writes `tls/{ca,agent,controller}.{crt,key}` (mode 0600, 10 years) and
 `kubernetes-secret.yaml` with `ca.crt`, `tls.crt`, `tls.key`, `address`.
 
 Start order in `run`: marker (missing: exit code 3 after 30 s), start checks, `Volumes::start`, firewall applied and read back, `open_port`, then serve. A task checks firewall and
