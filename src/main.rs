@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -8,6 +9,7 @@ use ugreen_csi::agent::nvmet;
 use ugreen_csi::agent::target::TargetError;
 use ugreen_csi::controller;
 use ugreen_csi::names::ExportName;
+use ugreen_csi::node::helper;
 
 /// Block volumes from a UGREEN NAS for Kubernetes (unofficial).
 #[derive(Parser)]
@@ -30,6 +32,12 @@ enum Command {
         /// The directory with the files `address`, `ca.crt`, `tls.crt` and `tls.key`.
         #[arg(long, value_name = "DIRECTORY")]
         agent_config: PathBuf,
+    },
+    /// Work that can wait for the NAS. Only the node plugin itself runs this, see src/node/helper.rs.
+    #[command(name = helper::SUBCOMMAND, hide = true)]
+    NodeHelper {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<OsString>,
     },
 }
 
@@ -57,6 +65,7 @@ async fn main() -> ExitCode {
         Command::Agent(AgentCommand::FenceWorker { name, file }) => {
             return run_fence_worker(&name, &file);
         }
+        Command::NodeHelper { arguments } => return helper::main(arguments.into_iter()),
         Command::Controller {
             csi_address,
             agent_config,

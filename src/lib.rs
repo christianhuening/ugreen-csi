@@ -5,9 +5,11 @@ pub mod controller;
 pub mod identity;
 pub mod names;
 pub mod nft;
+pub mod node;
 pub mod process;
 pub mod publish_context;
 pub mod serve;
+pub mod sys;
 pub mod volume_size;
 
 /// Code generated from the files in `proto/`.
