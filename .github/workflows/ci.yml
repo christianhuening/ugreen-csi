@@ -31,7 +31,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo deny --locked check
 
-  # The Helm chart and the Compose file, without a cluster.
+  # The Helm chart and the Compose file, without a cluster, and how they are published.
   chart:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -41,6 +41,8 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - run: scripts/chart-test
+      - run: scripts/publish-test
+      - run: nix run --inputs-from path:. nixpkgs#actionlint
 
   # Every file in nix/tests is a check of the flake, and every check gets a job of its own below.
   list-vm-tests:
@@ -81,3 +83,39 @@ jobs:
       - name: Show the log
         if: always()
         run: cat target/vm-tests/*.log
+
+  images:
+    uses: ./.github/workflows/images.yml
+    with:
+      version-suffix: -test.${{ github.run_number }}
+
+  # Makes a version for tests from a commit that has passed everything above. The summary of the run says how to use it.
+  # The next push can cancel this job at any moment. That does no harm: image and chart each appear in the registry in
+  # one step, the chart last, and the next run publishes both under a version of its own.
+  publish:
+    needs: [rust, chart, list-vm-tests, vm-tests, images]
+    if: github.ref == 'refs/heads/v1' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Not into the checkout, where a file from an artifact could take the place of a script.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-amd64
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-arm64
+          path: ${{ runner.temp }}/images
+      - run: scripts/publish ghcr.io "$IMAGES/image-amd64.tar.gz" "$IMAGES/image-arm64.tar.gz" >>"$GITHUB_STEP_SUMMARY"
+        env:
+          IMAGES: ${{ runner.temp }}/images
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ github.token }}

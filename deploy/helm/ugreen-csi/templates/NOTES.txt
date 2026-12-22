@@ -1,4 +1,7 @@
 ugreen-csi {{ .Chart.AppVersion }} is installed. Unofficial. Not affiliated with UGREEN.
+{{- if contains "-test." .Chart.Version }}
+This is a test version. Nothing has run on a real NAS yet. Do not keep data on it that you cannot lose.
+{{- end }}
 
 Next steps:
 

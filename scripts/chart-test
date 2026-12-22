@@ -222,6 +222,15 @@ helm install ugreen-csi "$chart" --dry-run=client "${address[@]}" |
 # The label often exists already, and kubectl then refuses to change it without this option.
 grep --quiet 'kubectl label --overwrite ' "$work_directory/notes.txt" ||
   fail "the command for privileged pods does not change a label that is already there"
+# scripts/publish packages every tested commit with such a version.
+helm package "$chart" --version 0.0.0-test.1 --app-version 0.0.0-test.1 --destination "$work_directory" >/dev/null
+helm install ugreen-csi "$work_directory/ugreen-csi-0.0.0-test.1.tgz" --dry-run=client "${address[@]}" |
+  sed --quiet '/^NOTES:/,$p' >"$work_directory/test-version-notes.txt"
+grep --quiet '^This is a test version' "$work_directory/test-version-notes.txt" ||
+  fail "the notes of a test version do not say what it is"
+if grep 'test version' "$work_directory/notes.txt"; then
+  fail "the notes call every version a test version"
+fi
 
 echo "== Compose file"
 docker-compose --file "$compose_file" config --format json >"$work_directory/compose.json"
@@ -236,6 +245,15 @@ holds "the agent sees its directory at the same path as the NAS, and the kernel 
   and any(.volumes[]; .source == $directory and .target == $directory and (.read_only | not)
     and .bind and .bind.create_host_path != false)
   and any(.volumes[]; .source == "/lib/modules" and .target == "/lib/modules" and .read_only)'
+
+echo "== what the package says about itself"
+helm show chart "$chart" >"$work_directory/Chart.yaml"
+for text in Unofficial "not yet tested on a real NAS"; do
+  [[ $(yq .description "$work_directory/Chart.yaml") == *"$text"* ]] || fail "the description does not say: $text"
+done
+# Helm copies the first source to where GitHub looks for the repository of a package.
+[ "$(yq '.sources[0]' "$work_directory/Chart.yaml")" = "$(yq .package.repository "$repository/Cargo.toml")" ] ||
+  fail "the chart does not name the repository of Cargo.toml as its source"
 
 echo "== one version everywhere"
 version=$(yq '.package.version' "$repository/Cargo.toml")

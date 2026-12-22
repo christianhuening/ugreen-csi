@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Tests scripts/publish with a registry on this machine: scripts/publish-test [AMD64-IMAGE ARM64-IMAGE]
+#
+# The images are files from scripts/build-image. Without them, small stand-ins are published. Then other programs than
+# those of scripts/publish download everything, and it is compared with what was built. Nothing leaves this machine.
+set -euo pipefail
+
+if [ "$#" -ne 0 ] && [ "$#" -ne 2 ]; then
+  echo "usage: scripts/publish-test [AMD64-IMAGE ARM64-IMAGE]" >&2
+  exit 2
+fi
+
+repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+work_directory=$(mktemp -d "${TMPDIR:-/tmp}/publish-test.XXXXXX")
+registry_process=
+
+clean_up() {
+  if [ -n "$registry_process" ]; then
+    kill "$registry_process"
+    wait "$registry_process" || true
+  fi
+  # The test takes the right to write from some directories.
+  chmod -R u+w "$work_directory"
+  rm -rf -- "$work_directory"
+}
+trap clean_up EXIT
+
+# Nix copies a flake's whole directory, and ours can hold gigabytes of build results. The tools need only this part.
+mkdir "$work_directory/flake"
+cp -R -- "$repository"/{flake.nix,flake.lock,nix} "$work_directory/flake"
+tools=$(nix build --no-link --print-out-paths "path:$work_directory/flake#publish-tools")
+PATH=$tools/bin:$PATH
+# Helm must not use anything that this user has set up or downloaded.
+export HELM_CACHE_HOME=$work_directory/helm/cache HELM_CONFIG_HOME=$work_directory/helm/config
+export HELM_DATA_HOME=$work_directory/helm/data KUBECONFIG=/dev/null
+
+fail() {
+  echo "FAILED: $1" >&2
+  exit 1
+}
+
+# Usage: make_image FILE ARCHITECTURE VERSION [CONTENT]. A stand-in, in the format of scripts/build-image.
+make_image() {
+  local file=$1 architecture=$2 version=$3 content=${4:-content} directory layer_digest
+  directory=$(mktemp -d "$work_directory/image.XXXXXX")
+  echo "$content for $architecture" >"$directory/program"
+  tar -C "$directory" --mtime=@0 -cf "$directory/layer.tar" program
+  layer_digest=$(sha256sum "$directory/layer.tar" | cut -d ' ' -f 1)
+  jq --null-input --arg architecture "$architecture" --arg version "$version" --arg layer "sha256:$layer_digest" '{
+    architecture: $architecture, os: "linux", rootfs: {type: "layers", diff_ids: [$layer]},
+    config: {Entrypoint: ["/program"], Labels: {
+      "org.opencontainers.image.revision": "0123456789abcdef",
+      "org.opencontainers.image.source": "https://github.com/christianhuening/ugreen-csi",
+      "org.opencontainers.image.version": $version}}}' >"$directory/config.json"
+  jq --null-input --arg name "ghcr.io/christianhuening/ugreen-csi:$version" \
+    '[{Config: "config.json", RepoTags: [$name], Layers: ["layer.tar"]}]' >"$directory/manifest.json"
+  tar -C "$directory" -czf "$file" layer.tar config.json manifest.json
+}
+
+# The registry wants a login, like the real one before its packages are public.
+# The hash belongs to the password "test-password".
+# shellcheck disable=SC2016 # These dollar signs belong to the hash.
+echo 'publisher:$2y$04$1XAMguEpuePpDv6lYQAXo.3V1nmhgz5RnxK.Clzlb4d4yTmkqqHbq' >"$work_directory/passwords"
+stored=$work_directory/registry
+cat >"$work_directory/registry.yaml" <<SETTINGS
+version: 0.1
+storage: { filesystem: { rootdirectory: "$stored" } }
+http: { addr: "127.0.0.1:0", secret: only-for-this-test }
+auth: { htpasswd: { realm: test, path: "$work_directory/passwords" } }
+SETTINGS
+registry serve "$work_directory/registry.yaml" >"$work_directory/registry.log" 2>&1 &
+registry_process=$!
+# The registry chooses a free port and writes it to its log.
+registry=
+for _ in {1..100}; do
+  registry=$(sed --quiet 's/.*msg="listening on \([0-9.:]*\)".*/\1/p' "$work_directory/registry.log")
+  [ -z "$registry" ] || break
+  sleep 0.1
+done
+[ -n "$registry" ] || fail "the registry does not start: $(cat "$work_directory/registry.log")"
+
+# Usage: publish AMD64-IMAGE ARM64-IMAGE. The summary goes to the file "summary", all other output to "log".
+publish() {
+  REGISTRY_USER=publisher REGISTRY_PASSWORD=test-password "$repository/scripts/publish" "$registry" "$@" \
+    >"$work_directory/summary" 2>"$work_directory/log"
+}
+
+# Usage: refuses WHAT EXPECTED-TEXT AMD64-IMAGE ARM64-IMAGE
+refuses() {
+  local what=$1 expected_text=$2
+  shift 2
+  if publish "$@"; then
+    fail "publishes $what"
+  fi
+  grep --quiet --fixed-strings "$expected_text" "$work_directory/log" ||
+    fail "the message about $what does not contain '$expected_text': $(cat "$work_directory/log")"
+}
+
+# Everything that the registry has, with checksums.
+stored_files() {
+  find "$stored" -type f -exec sha256sum {} + | sort
+}
+
+# Usage: raw_manifest NAME:VERSION. What a stranger with a login gets.
+raw_manifest() {
+  skopeo --insecure-policy inspect --raw --tls-verify=false --creds publisher:test-password \
+    "docker://$registry/christianhuening/$1"
+}
+
+unofficial="Unofficial. Not affiliated with UGREEN."
+repositories=$stored/docker/registry/v2/repositories/christianhuening
+
+echo "== publish"
+amd64_image=${1:-$work_directory/amd64.tar.gz}
+arm64_image=${2:-$work_directory/arm64.tar.gz}
+if [ "$#" -eq 0 ]; then
+  make_image "$amd64_image" amd64 0.1.0-test.7
+  make_image "$arm64_image" arm64 0.1.0-test.7
+fi
+image=$(tar -xzOf "$amd64_image" manifest.json | jq --raw-output '.[0].RepoTags[0]')
+version=${image##*:}
+
+if REGISTRY_USER='' REGISTRY_PASSWORD='' "$repository/scripts/publish" "$registry" "$amd64_image" "$arm64_image" \
+  >"$work_directory/log" 2>&1; then
+  fail "publishes without a login"
+fi
+[ ! -e "$stored/docker/registry/v2/repositories" ] || fail "something was published without a login"
+publish "$amd64_image" "$arm64_image" || fail "does not publish: $(cat "$work_directory/log")"
+cat "$work_directory/summary"
+
+echo "== the image, as others get it"
+raw_manifest "ugreen-csi:$version" >"$work_directory/index.json"
+jq --exit-status '[.manifests[].platform | "\(.os)/\(.architecture)"] == ["linux/amd64", "linux/arm64"]' \
+  "$work_directory/index.json" >/dev/null || fail "the index does not name both platforms"
+for architecture in amd64 arm64; do
+  archive=$amd64_image
+  [ "$architecture" = amd64 ] || archive=$arm64_image
+  built=$work_directory/built-$architecture
+  pulled=$work_directory/pulled-$architecture
+  mkdir "$built"
+  tar -xzf "$archive" -C "$built"
+  skopeo --insecure-policy copy --quiet --override-arch "$architecture" --src-tls-verify=false \
+    --src-creds publisher:test-password "docker://$registry/${image#*/}" "dir:$pulled"
+  # The configuration has the checksums of the layers, so this alone would be enough for an honest registry.
+  cmp "$built/$(jq --raw-output '.[0].Config' "$built/manifest.json")" \
+    "$pulled/$(jq --raw-output '.config.digest | ltrimstr("sha256:")' "$pulled/manifest.json")" ||
+    fail "the configuration for $architecture is not the one that was built"
+  jq --raw-output '.[0].Layers[]' "$built/manifest.json" >"$built/layers"
+  jq --raw-output '.layers[].digest | ltrimstr("sha256:")' "$pulled/manifest.json" >"$pulled/layers"
+  [ "$(wc -l <"$built/layers")" -eq "$(wc -l <"$pulled/layers")" ] || fail "layers for $architecture are missing"
+  while read -r built_layer pulled_layer; do
+    gzip --decompress --stdout "$pulled/$pulled_layer" | cmp - "$built/$built_layer" ||
+      fail "a layer for $architecture is not the one that was built"
+  done < <(paste -d ' ' "$built/layers" "$pulled/layers")
+done
+repository_address=https://github.com/christianhuening/ugreen-csi
+jq --exit-status --arg version "$version" --arg address "$repository_address" '.annotations
+  | .["org.opencontainers.image.version"] == $version and .["org.opencontainers.image.source"] == $address
+    and .["org.opencontainers.image.revision"] != null' "$work_directory/index.json" >/dev/null ||
+  fail "the index does not say from which version, commit and repository it is"
+
+echo "== the chart, as others get it"
+helm registry login --plain-http --username publisher --password-stdin "$registry" <<<test-password 2>/dev/null
+chart=oci://$registry/christianhuening/charts/ugreen-csi
+[ "$(helm show chart "$chart" --version "$version" --plain-http 2>/dev/null | yq '.version + " " + .appVersion')" \
+  = "$version $version" ] || fail "the chart does not have the version $version"
+helm pull "$chart" --version "$version" --plain-http --destination "$work_directory" 2>/dev/null
+images=$(helm template ugreen-csi "$work_directory/ugreen-csi-$version.tgz" --kube-version 1.37.3 \
+  --set storage.address=192.0.2.10 |
+  yq --no-doc '.spec.template.spec.containers[]? | select(.name == "driver") | .image' | sort --unique)
+[ "$images" = "$image" ] || fail "the chart uses $images instead of $image"
+raw_manifest "charts/ugreen-csi:$version" | jq --exit-status --arg address "$repository_address" \
+  '.annotations["org.opencontainers.image.source"] == $address' >/dev/null ||
+  fail "GitHub cannot see to which repository the chart belongs"
+
+echo "== summary and files of a release"
+for line in \
+  "$unofficial" \
+  "    image: $image" \
+  "    helm install ugreen-csi oci://$registry/christianhuening/charts/ugreen-csi --version $version \\"; do
+  grep --quiet --line-regexp --fixed-strings -- "$line" "$work_directory/summary" ||
+    fail "the summary does not have the line: $line"
+done
+revision=$(jq --raw-output '.annotations["org.opencontainers.image.revision"]' "$work_directory/index.json")
+grep --quiet --fixed-strings "($repository_address/blob/$revision/deploy/compose/compose.yaml)" "$work_directory/summary" ||
+  fail "the summary has no link to the Compose file of the same commit"
+grep --quiet 'cannot be downloaded without a login' "$work_directory/summary" ||
+  fail "the summary does not say that the packages are private"
+(cd "$repository/target/publish" && sha256sum --check --strict SHA256SUMS)
+cmp "$repository/target/publish/ugreen-csi-$version.tgz" "$work_directory/ugreen-csi-$version.tgz" ||
+  fail "the chart for a release is not the published one"
+cmp "$repository/target/publish/compose.yaml" "$repository/deploy/compose/compose.yaml"
+
+echo "== publish the same again"
+raw_manifest "charts/ugreen-csi:$version" >"$work_directory/chart.json"
+publish "$amd64_image" "$arm64_image" || fail "does not publish the same version again: $(cat "$work_directory/log")"
+raw_manifest "ugreen-csi:$version" | cmp - "$work_directory/index.json" || fail "the image has changed"
+raw_manifest "charts/ugreen-csi:$version" | cmp - "$work_directory/chart.json" || fail "the chart has changed"
+
+echo "== what it refuses"
+make_image "$work_directory/other-amd64.tar.gz" amd64 "$version" "other content"
+make_image "$work_directory/other-arm64.tar.gz" arm64 "$version" "other content"
+refuses "other content under a version that exists" "never changes" "$work_directory"/other-{amd64,arm64}.tar.gz
+raw_manifest "ugreen-csi:$version" | cmp - "$work_directory/index.json" || fail "a published image was replaced"
+# The registry cannot read this version and answers with an error, but it could still replace it.
+version_link=$repositories/ugreen-csi/_manifests/tags/$version/current/link
+stored_files >"$work_directory/stored-files"
+chmod a-r "$version_link"
+refuses "a version that it cannot read" "http 500" "$work_directory"/other-{amd64,arm64}.tar.gz
+chmod u+r "$version_link"
+stored_files | cmp - "$work_directory/stored-files" || fail "sends something although it cannot read the version"
+# A version without -test. is a release. This one is older than every real one.
+make_image "$work_directory/new-amd64.tar.gz" amd64 0.0.1
+make_image "$work_directory/new-arm64.tar.gz" arm64 0.0.1
+refuses "the same architecture twice" "not for arm64" "$work_directory"/{new-amd64,new-amd64}.tar.gz
+refuses "images of two versions" "not of the same version" "$work_directory"/{new-amd64,other-arm64}.tar.gz
+
+echo "== a step fails"
+chmod -R u-w "$repositories/ugreen-csi"
+if publish "$work_directory"/new-{amd64,arm64}.tar.gz; then
+  fail "does not notice that the image was not stored"
+fi
+[ ! -s "$work_directory/summary" ] || fail "announces an image that was not stored"
+[ ! -e "$repositories/charts/ugreen-csi/_manifests/tags/0.0.1" ] || fail "published a chart without its image"
+chmod -R u+w "$repositories/ugreen-csi"
+chmod -R u-w "$repositories/charts"
+if publish "$work_directory"/new-{amd64,arm64}.tar.gz; then
+  fail "does not notice that the chart was not stored"
+fi
+[ ! -s "$work_directory/summary" ] || fail "announces a chart that was not stored"
+raw_manifest ugreen-csi:0.0.1 >/dev/null || fail "the image was not published before the chart"
+chmod -R u+w "$repositories/charts"
+publish "$work_directory"/new-{amd64,arm64}.tar.gz || fail "a second attempt does not help: $(cat "$work_directory/log")"
+raw_manifest charts/ugreen-csi:0.0.1 >/dev/null || fail "the second attempt did not publish the chart"
+# The page of a release on GitHub gets this text.
+grep --quiet --line-regexp --fixed-strings "$unofficial" "$work_directory/summary" ||
+  fail "the summary of a release does not say: $unofficial"
+
+echo "publish-test: passed"

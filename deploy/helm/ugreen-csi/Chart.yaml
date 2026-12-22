@@ -1,6 +1,6 @@
 apiVersion: v2
 name: ugreen-csi
-description: Block volumes from a UGREEN NAS for Kubernetes. Unofficial. Not affiliated with UGREEN.
+description: Block volumes from a UGREEN NAS for Kubernetes. Unofficial development version, not yet tested on a real NAS. Not affiliated with UGREEN.
 type: application
 # Both are the version in Cargo.toml.
 version: 0.1.0

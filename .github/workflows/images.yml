@@ -1,0 +1,49 @@
+# Builds the container image for both architectures, each on a machine of its own kind, and tries it there.
+# The artifacts image-amd64 and image-arm64 have the files for scripts/publish.
+name: images
+
+on:
+  workflow_call:
+    inputs:
+      version-suffix:
+        description: Comes behind the version of Cargo.toml, for example -test.12
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: image ${{ matrix.architecture }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-latest
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      FILE: image-${{ matrix.architecture }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: scripts/build-image "$FILE" "$VERSION_SUFFIX"
+        env:
+          VERSION_SUFFIX: ${{ inputs.version-suffix }}
+      - run: scripts/image-check "$FILE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.architecture }}
+          path: ${{ env.FILE }}
+          if-no-files-found: error
+          # The file is compressed already.
+          compression-level: 0
+          retention-days: 14
+          # For a second attempt of the same run.
+          overwrite: true

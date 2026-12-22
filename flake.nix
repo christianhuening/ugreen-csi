@@ -28,14 +28,17 @@
       packages = forEachSystem (pkgs: {
         default = pkgs.pkgsStatic.callPackage ./nix/package.nix { };
         # The container image, for the architecture on which it is built.
-        image = pkgs.callPackage ./nix/image.nix { };
+        image = pkgs.callPackage ./nix/image.nix { nixpkgsRevision = nixpkgs.rev; };
         # For scripts/chart-test.
         chart-test-tools = pkgs.callPackage ./nix/chart-test-tools.nix { };
+        # For scripts/publish and scripts/publish-test.
+        publish-tools = pkgs.callPackage ./nix/publish-tools.nix { };
       });
 
       devShells = forEachSystem (pkgs: {
         default = pkgs.mkShell {
           packages = [
+            pkgs.actionlint
             pkgs.cargo
             pkgs.cargo-deny
             pkgs.clippy

@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Publishes the container image and the Helm chart: scripts/publish REGISTRY AMD64-IMAGE ARM64-IMAGE
+#
+# REGISTRY is a host, ghcr.io for example. The images are files from scripts/build-image. They decide about the name and
+# the version, also for the chart. The user and the password for the registry are in REGISTRY_USER and REGISTRY_PASSWORD.
+#
+# Standard output gets a summary in Markdown for the people who install this version, and standard error the rest.
+# What a release offers for download is afterwards in target/publish: the chart, the Compose file and their checksums.
+#
+# The image comes first and the chart last, and each appears in the registry in one step. So wherever this ends early,
+# there is never a chart without its image. An image without its chart does no harm, and a second attempt completes it.
+set -euo pipefail
+
+if [ "$#" -ne 3 ]; then
+  echo "usage: scripts/publish REGISTRY AMD64-IMAGE ARM64-IMAGE" >&2
+  exit 2
+fi
+registry=$1
+declare -A archives=([amd64]=$2 [arm64]=$3)
+
+exec 3>&1 >&2
+
+repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+release_directory=$repository/target/publish
+work_directory=$(mktemp -d "${TMPDIR:-/tmp}/publish.XXXXXX")
+trap 'rm -rf -- "$work_directory"' EXIT
+
+# Nix copies a flake's whole directory, and ours can hold gigabytes of build results. The tools need only this part.
+mkdir "$work_directory/flake"
+cp -R -- "$repository"/{flake.nix,flake.lock,nix} "$work_directory/flake"
+tools=$(nix build --no-link --print-out-paths "path:$work_directory/flake#publish-tools")
+PATH=$tools/bin:$PATH
+# The login ends with this script and does not change the user's own.
+export REGCTL_CONFIG=$work_directory/regctl.json DOCKER_CONFIG=$work_directory/docker
+export HELM_REGISTRY_CONFIG=$work_directory/helm.json
+
+fail() {
+  echo "FAILED: $1" >&2
+  exit 1
+}
+
+regctl_options=()
+helm_options=()
+# The registry of scripts/publish-test.
+if [[ $registry == 127.0.0.1:* ]]; then
+  regctl_options=(--host "reg=$registry,tls=disabled")
+  helm_options=(--plain-http)
+fi
+
+echo "== put the image together"
+layout=ocidir://$work_directory/layout
+for architecture in amd64 arm64; do
+  archive=${archives[$architecture]}
+  tar -xzOf "$archive" manifest.json | jq '.[0]' >"$work_directory/manifest.json"
+  jq --raw-output '.RepoTags[0]' "$work_directory/manifest.json" >"$work_directory/name-$architecture"
+  tar -xzOf "$archive" "$(jq --raw-output .Config "$work_directory/manifest.json")" >"$work_directory/$architecture.json"
+  [ "$(jq --raw-output .architecture "$work_directory/$architecture.json")" = "$architecture" ] ||
+    fail "$archive is not for $architecture"
+  regctl image import "$layout:docker-$architecture" "$archive"
+  # The same layers and the same configuration, only described in the newer format.
+  regctl image mod "$layout:docker-$architecture" --to-oci --create "$layout:$architecture"
+done
+# The labels in there name the version and the commit.
+if ! cmp "$work_directory"/name-{amd64,arm64} ||
+  ! diff <(jq --sort-keys .config "$work_directory/amd64.json") <(jq --sort-keys .config "$work_directory/arm64.json"); then
+  fail "the two images are not of the same version and commit"
+fi
+image=$(<"$work_directory/name-amd64")
+version=${image##*:}
+# The address of the Compose file of the same commit.
+compose_address=$(jq --raw-output '.config.Labels | .["org.opencontainers.image.source"] + "/blob/"
+  + .["org.opencontainers.image.revision"] + "/deploy/compose/compose.yaml"' "$work_directory/amd64.json")
+# GitHub shows the labels only if the index has them, too.
+mapfile -t annotations < <(
+  jq --raw-output '.config.Labels | to_entries[] | "--annotation=\(.key)=\(.value)"' "$work_directory/amd64.json"
+)
+regctl index create "$layout:index" --ref "$layout:amd64" --ref "$layout:arm64" "${annotations[@]}"
+image_digest=$(regctl image digest "$layout:index")
+
+echo "== package the chart"
+rm -rf -- "$release_directory"
+mkdir -p "$release_directory"
+chart_directory=$work_directory/ugreen-csi
+cp -R -- "$repository/deploy/helm/ugreen-csi" "$chart_directory"
+# The package contains these times. With the time of the commit, a second attempt creates the same package.
+commit_time=@$(git -C "$repository" log -1 --format=%ct)
+find "$chart_directory" -exec touch --date="$commit_time" {} +
+helm package "$chart_directory" --version "$version" --app-version "$version" --destination "$release_directory"
+chart_file=$release_directory/ugreen-csi-$version.tgz
+touch --date="$commit_time" "$chart_file"
+chart_images=$(helm template ugreen-csi "$chart_file" --kube-version 1.37.0 --set storage.address=192.0.2.10 |
+  yq --no-doc '.spec.template.spec.containers[]? | select(.name == "driver") | .image' | sort --unique)
+[ "$chart_images" = "$image" ] || fail "the chart uses the image $chart_images instead of $image"
+cp -- "$repository/deploy/compose/compose.yaml" "$release_directory"
+(cd "$release_directory" && sha256sum -- * >"$work_directory/SHA256SUMS")
+cp -- "$work_directory/SHA256SUMS" "$release_directory"
+
+echo "== publish"
+published_image=$registry/${image#*/}
+charts=$(dirname "$published_image")/charts
+if [ -n "${REGISTRY_PASSWORD:-}" ]; then
+  # `printf` is part of the shell, so the password does not appear in the list of processes.
+  printf %s "$REGISTRY_PASSWORD" |
+    regctl "${regctl_options[@]}" registry login --user "$REGISTRY_USER" --pass-stdin "$registry"
+  printf %s "$REGISTRY_PASSWORD" |
+    helm registry login "${helm_options[@]}" --username "$REGISTRY_USER" --password-stdin "$registry"
+fi
+# Only "not found" means that this version is new. After any other error it could exist, and the next step could replace it.
+if ! existing_digest=$(regctl "${regctl_options[@]}" image digest "$published_image" 2>"$work_directory/digest-error"); then
+  grep --quiet --fixed-strings "[http 404]" "$work_directory/digest-error" ||
+    fail "cannot find out whether $published_image exists: $(<"$work_directory/digest-error")"
+fi
+if [ -n "$existing_digest" ] && [ "$existing_digest" != "$image_digest" ]; then
+  fail "$published_image exists with other content, and a published version never changes"
+fi
+regctl "${regctl_options[@]}" image copy "$layout:index" "$published_image"
+[ "$(regctl "${regctl_options[@]}" image digest "$published_image")" = "$image_digest" ] ||
+  fail "the registry has another image than the one that was sent"
+helm push "${helm_options[@]}" "$chart_file" "oci://$charts"
+
+# Asks like somebody without a login.
+private_packages=()
+for package in "$published_image" "$charts/ugreen-csi:$version"; do
+  REGCTL_CONFIG=$work_directory/no-regctl.json DOCKER_CONFIG=$work_directory/no-docker \
+    regctl "${regctl_options[@]}" manifest head "$package" >/dev/null 2>&1 || private_packages+=("${package%:*}")
+done
+
+{
+  echo "## ugreen-csi $version"
+  echo
+  echo "Unofficial. Not affiliated with UGREEN."
+  echo
+  if [[ $version == *-test.* ]]; then
+    echo "**This is a test version. Nothing has run on a real NAS yet. Do not keep data on it that you cannot lose.**"
+    echo
+  fi
+  if [ "${#private_packages[@]}" -ne 0 ]; then
+    echo "These packages cannot be downloaded without a login: ${private_packages[*]}."
+    echo "To change that, open <https://github.com/christianhuening?tab=packages>, and in each package"
+    echo "*Package settings*, *Change visibility*, *Public*."
+    echo
+  fi
+  cat <<SUMMARY
+On the NAS, in [deploy/compose/compose.yaml]($compose_address). Use the same image for the \`docker run\` in its step 2:
+
+    image: $image
+
+In the cluster, with the address of your NAS:
+
+    helm install ugreen-csi oci://$charts/ugreen-csi --version $version \\
+      --namespace ugreen-csi --create-namespace --set storage.address=192.0.2.10
+SUMMARY
+} >&3

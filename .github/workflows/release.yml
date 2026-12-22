@@ -1,0 +1,109 @@
+# Publishes a version when its tag is pushed, for example v0.1.0. The tag needs a commit for which CI has passed.
+# Started by hand, it builds everything and publishes it only to a registry that ends with the job.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version in Cargo.toml
+        if: github.event_name == 'push'
+        run: |
+          version=$(yq '.package.version' Cargo.toml)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag $TAG does not belong to the version $version in Cargo.toml"
+            exit 1
+          fi
+        env:
+          TAG: ${{ github.ref_name }}
+      - name: Ask whether CI has passed for this commit
+        if: github.event_name == 'push'
+        run: |
+          commit=$(git rev-parse HEAD)
+          passed_runs=$(gh api --jq .total_count \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&status=success&head_sha=$commit")
+          if [ "$passed_runs" -eq 0 ]; then
+            echo "::error::CI has not passed for the commit $commit"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  images:
+    needs: check
+    uses: ./.github/workflows/images.yml
+
+  publish:
+    needs: images
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # for the release
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Not into the checkout, where a file from an artifact could take the place of a script.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-amd64
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-arm64
+          path: ${{ runner.temp }}/images
+      - run: |
+          scripts/publish ghcr.io "$IMAGES/image-amd64.tar.gz" "$IMAGES/image-arm64.tar.gz" >summary.md
+          cat summary.md >>"$GITHUB_STEP_SUMMARY"
+        env:
+          IMAGES: ${{ runner.temp }}/images
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ github.token }}
+      - run: gh release create "$TAG" --verify-tag --title "ugreen-csi $TAG" --notes-file summary.md target/publish/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+
+  dry-run:
+    needs: images
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Not into the checkout, where a file from an artifact could take the place of a script.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-amd64
+          path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-arm64
+          path: ${{ runner.temp }}/images
+      - run: scripts/publish-test "$IMAGES/image-amd64.tar.gz" "$IMAGES/image-arm64.tar.gz"
+        env:
+          IMAGES: ${{ runner.temp }}/images

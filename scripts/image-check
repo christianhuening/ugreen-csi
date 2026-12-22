@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Checks an image on a machine of its own architecture: scripts/image-check FILE
+#
+# FILE comes from scripts/build-image. This needs Docker, and readelf from the binutils.
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: scripts/image-check FILE" >&2
+  exit 2
+fi
+file=$1
+
+work_directory=$(mktemp -d "${TMPDIR:-/tmp}/image-check.XXXXXX")
+image=
+clean_up() {
+  # Nix has taken the right to write from its directories.
+  chmod -R u+w "$work_directory"
+  rm -rf -- "$work_directory"
+  [ -z "$image" ] || docker image rm "$image" >/dev/null
+}
+trap clean_up EXIT
+
+fail() {
+  echo "FAILED: $1" >&2
+  exit 1
+}
+
+echo "== files"
+tar -xzf "$file" -C "$work_directory"
+manifest=$work_directory/manifest.json
+architecture=$(jq --raw-output .architecture "$work_directory/$(jq --raw-output '.[0].Config' "$manifest")")
+while read -r layer; do
+  # Each beside its archive, because a layer may not write into the directories of another one.
+  tar -xf "$work_directory/$layer" -C "$(dirname "$work_directory/$layer")" --transform='s,^/,,'
+done < <(jq --raw-output '.[0].Layers[]' "$manifest")
+
+for package in e2fsprogs glibc kmod nftables tokio; do
+  grep --quiet "^$package " "$work_directory"/*/share/licenses/ugreen-csi/THIRD-PARTY ||
+    fail "the list of licences does not have $package"
+done
+# Files with unusual names. The licence of sha1_smol refers to its file AUTHORS for the copyright.
+for text in "glibc/COPYINGv3" "crates/sha1_smol-*/AUTHORS"; do
+  compgen -G "$work_directory/*/share/licenses/ugreen-csi/texts/$text" >/dev/null || fail "the licence text $text is missing"
+done
+
+if [ "$architecture" = arm64 ]; then
+  # A Raspberry Pi 5 can use pages of 16 KiB. Linux then loads only programs and libraries whose parts are aligned to that.
+  # readelf complains about every file that is neither, and those do not matter.
+  { find "$work_directory" -type f -exec readelf --program-headers --wide {} + 2>/dev/null || true; } |
+    awk '/^File: / { file = $2 } $1 == "LOAD" { print $NF, file }' | sort --unique >"$work_directory/alignments"
+  grep --quiet '/bin/ugreen-csi$' "$work_directory/alignments" || fail "readelf does not show the parts of the driver"
+  while read -r alignment program; do
+    ((alignment >= 0x4000)) || fail "$program cannot run with pages of 16 KiB, its alignment is $alignment"
+  done <"$work_directory/alignments"
+  echo "$(wc -l <"$work_directory/alignments") programs and libraries can run with pages of 16 KiB"
+fi
+
+echo "== programs"
+image=$(docker load --quiet --input "$file")
+image=${image#Loaded image: }
+docker run --rm "$image" --version
+in_container() {
+  docker run --rm --entrypoint "$1" "$image" "${@:2}" 2>&1
+}
+in_container e2fsck -V
+in_container mkfs.ext4 -V
+in_container nft --version
+in_container modprobe --version
+# It has no option for its version. Without a file it shows the version and how to use it, and ends with an error.
+resize2fs_output=$(in_container resize2fs) || true
+echo "$resize2fs_output"
+[[ $resize2fs_output == "resize2fs 1."* ]] || fail "resize2fs does not start"
+
+echo "image-check: passed"
