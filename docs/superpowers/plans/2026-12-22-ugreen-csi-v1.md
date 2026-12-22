@@ -416,7 +416,7 @@ the stage record if the disk is gone.
 - [ ] Table test for `decide` with every combination of `NotMounted`, generation older/equal/newer/unknown and alive/dead. Tests with recorded `/sys` trees: multipath on and off, a dying controller, two
   volumes, a foreign NVMe disk; mountinfo with `\040`, stacked mounts, IPv6 connect string in one line.
 - [ ] VM test `node-blocks`: connect, find, tune (`io_timeout` 600000, `discard_max_bytes` 0, both still set after a reconnect); second connect with the same name is recognised; private clone: after a repair, unmounting one
-  target leaves staging and the other target intact; stacked unmount; `check` on a disk without a file system, with a damaged one and on an unreadable one never writes to it (checksum before and after); `apply_group`
+  target leaves staging and the other target intact; stacked unmount; `check` never writes to a disk without a file system or to an unreadable one (checksum before and after), and reports a damaged one without formatting or mounting it; `apply_group`
   interrupted halfway is completed by the next run.
 - [ ] Implement, commit.
 

@@ -2,6 +2,9 @@
 
 Date: 2026-12-22. Status: **approved by the owner on 2026-12-22**.
 
+Corrected the same day, after the approval, from what the first tests and reviews showed. None of it changes an
+approach or a decision by the owner. The changed places are listed in "Corrections after the approval" at the end.
+
 Unofficial project. Not affiliated with, sponsored or endorsed by UGREEN.
 
 ## Intent
@@ -60,9 +63,10 @@ source code or documentation, **inferred** = our conclusion.
 | A node whose subsystem was removed drops the disk at once if the port still answers. If the port is closed, it keeps retrying | VM |
 | On one shared port, 100 attach and detach cycles of one volume did not disturb two others that were writing | VM |
 | A new attachment with a new name and the same volume UUID works while the dead file system is still mounted, once the old connection is deleted | VM |
-| Exports keep running when the agent container stops | inferred |
-| Kubernetes calls `NodePublishVolume` again and again for mounted volumes if the driver asks for it, with the current connection data | read (v1.37) |
-| The attacher re-attaches a volume by itself when `ListVolumes` says it is not attached; it compares every minute | read (v4.13.1) |
+| Exports keep running when the agent container stops | VM |
+| Kubernetes calls `NodePublishVolume` again and again for mounted volumes if the driver asks for it, with the current connection data | VM (v1.37.3) |
+| The attacher re-attaches a volume by itself when `ListVolumes` says it is not attached; it compares every minute | VM (v4.13.1) |
+| A running PostgreSQL pod recovers by itself after its disk has died and a new attachment exists | VM, with a stand-in for this driver (17 runs in several variants) |
 
 **Nothing has run on a UGREEN NAS or a Raspberry Pi yet.** The section "Order of work" puts the two tests that
 could sink this design before any driver code.
@@ -167,6 +171,8 @@ directory last, so that an interrupted run is noticed.
   reserved space was given back in a test without it.
 - **Space is reserved in full.** The agent refuses to create or grow a volume if that would leave less than 5
   percent or 50 GiB free on the NAS volume, whichever is larger.
+- **A completely full NAS volume** must not stop attaching and detaching, although every change of state writes a
+  new record. The agent keeps a spare file of 1 MiB and gives it up when a record would not fit otherwise.
 - **Discard is switched off** on the nodes, because it would give the reserved space back. If a file lost part
   of its reservation anyway, the agent reserves it again.
 - **Deleting** is refused while the volume is attached.
@@ -197,6 +203,7 @@ therefore has commands for the owner, run inside its container and carried out b
 - `ugreen-csi agent detach <volume>`: runs the full fence described below. If the cluster still uses the
   volume, Kubernetes attaches it again within about a minute.
 - `ugreen-csi agent delete <volume>`: only for detached volumes, and the volume ID has to be typed again.
+- `ugreen-csi agent accept-write-loss <volume>`: see "Detaching: the fence".
 
 After a NAS restart, even the volume of a running database is `detached` for a while. So whenever the agent
 itself detaches a volume, it keeps a note: "was attached to X until the NAS restart". `agent volumes` shows
@@ -254,7 +261,7 @@ path mounted, is that disk alive, and which generation does it have compared wit
 |---|---|
 | Living disk, same generation | Leave it alone. No new connection, no file system check |
 | Any disk with a **newer** generation than the call | A late call. Change nothing, return an error |
-| Nothing mounted | Connect and mount as described below |
+| Nothing mounted | Connect and mount as described below. The call can still carry an old generation, whose export is gone. Connecting then fails quickly with "unavailable" |
 | A disk with an **older** generation, even if it still looks alive, or a dead disk while the call has a new generation | Connect and mount as described below |
 | Dead disk, no newer generation yet | Return "unavailable" and wait |
 
@@ -263,8 +270,15 @@ path?** If not, because nothing is mounted there or something dead or older, the
 there. Publish reports success only when the pod's directory shows the living disk. Kubernetes does not check
 this itself.
 
-The check uses only `/proc` and `/sys`. It never touches the mounted file system, because that would hang
-while the NAS is away.
+The check uses only `/proc`, `/sys` and a small record on the node. It never touches the mounted file system,
+because that would hang while the NAS is away. The record holds the generation of the staged disk and is written
+before mounting: a dead disk disappears from `/sys` while its file system is still mounted, so its generation can no
+longer be looked up there.
+
+**Error codes matter.** After "unavailable", Kubernetes assumes that something may be mounted, repeats the call and
+cleans up later. After most other codes it takes the call as finished and may forget a mount that is still there.
+Stage and publish therefore answer every failure with "unavailable", except a request that is invalid in itself or
+asks for a second pod directory where only one is allowed.
 
 Connecting and mounting:
 
@@ -307,6 +321,11 @@ path and for other pods. The plugin therefore clones the staging mount (`open_tr
 6. Remove the subsystem.
 7. Store `detached`, then report success.
 
+**If the `fsync` in step 5 fails**, the NAS could not write everything to its own disk. The node is cut off all the
+same, so the volume becomes `detached`. But the kernel reports such an error only once, so the agent stores it next to
+the file before it goes on. From then on it refuses to attach the volume, until the owner has looked at the NAS's
+disks and accepted the possible loss with `ugreen-csi agent accept-write-loss <volume>`.
+
 `Detach` for a node that does not hold the volume succeeds and changes nothing. Kubernetes really sends such
 calls, and they must not cut off the node that does hold it.
 
@@ -324,8 +343,8 @@ The plugin finds the volume's disks through `/sys` by volume ID, not by what is 
 2. Unmount until nothing is left. After a repair there are several layers.
 3. Open every disk of this volume that still exists exclusively. Only the answer "busy" means that something
    still has the file system mounted, for example a monitoring pod. Then keep the connection and return an
-   error that says so. Deleting the connection now would lose data. A disk that no longer exists skips this
-   step.
+   error that says so. Deleting the connection now would lose data. A disk that no longer exists, or disappears at
+   any moment of the call, skips this step.
 4. Delete the connections and wait until they are gone.
 
 Steps 1 and 2 run in a separate process with a time limit, because they hang while the NAS is away. In that
@@ -334,7 +353,9 @@ that somebody has to force it, there is a documented command, `ugreen-csi node a
 
 ## After a NAS restart
 
-1. While the NAS is away, reads and writes wait. Nothing fails, however long it takes.
+1. While the NAS is away, reads and writes wait, however long it takes. The database's liveness probe can wait with
+   them. After about six minutes Kubernetes then decides to restart the container, which happens once the disk answers
+   or fails.
 2. The agent starts, sees a new boot ID, and turns all `attaching`, `attached` and `detaching` volumes into
    `detached`. That is safe because no connection survives a reboot of the kernel.
 3. It applies the firewall table and opens the port with only the empty subsystem. The nodes reconnect, are
@@ -347,10 +368,24 @@ that somebody has to force it, there is a documented command, `ugreen-csi node a
 6. When Kubernetes restarts the stopped container, it starts with the living mount, and PostgreSQL runs its
    own recovery.
 
-No person and no extra permission in the cluster is needed. We expect a few minutes from the moment the NAS is
-back, mostly waiting for Kubernetes' intervals. **Steps 5 and 6 as a chain are inferred from the Kubernetes
-source, so they are tested before the agent is built.** If the chain does not work, the fallback is to delete
-the pod by hand. The new pod runs through the same check and repair, also on the same node.
+No person and no extra permission in the cluster is needed. **This chain was tested** with the real Kubernetes 1.37.3,
+the real sidecars and PostgreSQL 18 in a virtual machine, with a stand-in for this driver
+(`spikes/recovery-chain/RESULT.md`): the database came back in the same pod with every row it had confirmed, and never
+saw an empty directory.
+
+**It normally takes one to three minutes** from the moment the NAS is back, and about eight in the worst case. Three
+waits follow one another: up to 1 minute until the attacher compares, up to 2 minutes until Kubernetes repeats the
+publish call (every error doubles its pause), and up to 5 minutes until it restarts the container (every crash doubles
+that pause too).
+
+If a volume stays dead, deleting the pod by hand is **not** a reliable way out: the new pod usually arrives before
+Kubernetes has detached the volume, and gets the old attachment data. What helps is to scale the workload to zero, wait
+until its `VolumeAttachment` is gone, and scale it up again, or `ugreen-csi agent detach <volume>`.
+
+**A planned NAS restart** leaves the exported files open. In a virtual machine the NAS volume was then not unmounted
+cleanly and repaired itself from its journal at the next start, without loss. Whether this matters on UGOS, for example
+for the RAID, is one of the questions of the first step in "Order of work". If it does, the agent has to remove its
+exports when the NAS shuts down.
 
 **An idle database does not notice.** PostgreSQL stops only when it has to write, and the usual probe
 `pg_isready` still reports success on a dead disk. The PostgreSQL recipe in the README therefore contains a
@@ -358,7 +393,8 @@ liveness probe that reads a file in the data directory, for example `cat "$PGDAT
 
 Two rules for `ListVolumes`:
 
-- It returns an error, never an empty or partial list, while the agent is unreachable or still loading.
+- It returns an error, never an empty or partial list, while the agent is unreachable or still loading. A volume whose
+  record is damaged is listed without a node, so that it does not keep the others from recovering.
 - After every new generation, whatever the reason, a volume is still reported as not attached until the agent
   has answered `Attach` for it three times. The count is kept in the volume's record. The attacher otherwise
   never asks again if the first answer gets lost, and the volume would stay dead. Repeated calls return the
@@ -368,7 +404,7 @@ Two rules for `ListVolumes`:
 
 | What happens | What the driver does |
 |---|---|
-| Network cut, NAS keeps running | The node reconnects and carries on. Nothing was lost, so nothing restarts |
+| Network cut, NAS keeps running | The node reconnects and carries on. Nothing was lost. After more than about six minutes Kubernetes may restart the database, because its liveness probe waited too long |
 | Agent stops, crashes or is updated | Volumes keep working. At start the agent compares its records with the kernel, by fixed rules: a complete export that matches is adopted. An `attached` volume with a missing or incomplete export is fenced and becomes `detached`, and Kubernetes attaches it afresh. `attaching` and `detaching` go forward through the fence. An export with this agent's instance ID but without a record is fenced and removed. If it finds exports of this driver with another instance ID, it changes nothing and refuses to start. It never clears or rebuilds an export under an old name |
 | A node dies | Kubernetes does not move its volumes by itself. After you have confirmed that the node is off, set the `out-of-service` taint. Force-deleting the pod works too, about 6 minutes later. Detaching then cuts the node off, even if it is still running |
 | A cut-off node comes back | Its old name is refused, its queued writes fail, and it drops the disk |
@@ -543,3 +579,16 @@ levels 1 to 3 on every change.
 - Whether a node shuts down cleanly while the NAS is away.
 - The size of the project. Comparable code suggests roughly 4,000 to 6,000 lines plus at least as much for
   tests. That is a guess.
+
+## Corrections after the approval
+
+All from 2026-12-22, from the recovery experiment, the first virtual-machine tests and the reviews of the first parts:
+
+1. The recovery chain is tested, no longer inferred. The expected times are given, and "delete the pod by hand" is no
+   longer named as the fallback, because it often does not help.
+2. A long outage can restart the database's container, because the liveness probe waits as well.
+3. The node keeps a small record of the staged disk's generation, and stage and publish answer with "unavailable".
+4. A damaged record no longer keeps the other volumes from recovering.
+5. A write error of the NAS's own disk during the fence locks the volume until the owner accepts the possible loss.
+6. A spare file keeps attach and detach working on a completely full NAS volume.
+7. A planned NAS restart may leave the NAS volume not cleanly unmounted. Open until the test on the real NAS.
