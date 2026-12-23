@@ -96,6 +96,7 @@ in
 
   testScript = ''
     ${builtins.readFile ./kubernetes.py}
+    ${builtins.readFile ./ginkgo_report.py}
     ${builtins.readFile ./storage_suite.py}
 
     with explained():

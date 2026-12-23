@@ -43,9 +43,8 @@ def run_storage_suite(labels: str) -> None:
         t.assertEqual(status, 0)
 
     with subtest("only tests are skipped that the driver cannot pass"):
-        [suite] = json.loads(node1.succeed("cat /tmp/report.json"))
         passed = 0
-        for test in suite["SpecReports"]:
+        for test in ginkgo_report(node1)["SpecReports"]:
             name = " ".join(
                 [*(test["ContainerHierarchyTexts"] or []), test["LeafNodeText"]]
             )

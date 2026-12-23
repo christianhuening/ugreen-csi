@@ -23,6 +23,7 @@ in
   testScript = ''
     client = nas  # The NAS is its own node.
     ${driver.functions}
+    ${builtins.readFile ../vm/ginkgo_report.py}
 
     # What csi-sanity says when it skips a test, and the capability that the test needs.
     NEEDED_CAPABILITY = {
@@ -89,9 +90,8 @@ in
         )
 
     with subtest("only tests that the driver cannot pass are skipped"):
-        [suite] = json.loads(nas.succeed("cat /tmp/report.json"))
         tests: dict[str, list[tuple[str, str]]] = {}
-        for test in suite["SpecReports"]:
+        for test in ginkgo_report(nas)["SpecReports"]:
             if test["LeafNodeType"] == "It":
                 name = " ".join([*(test["ContainerHierarchyTexts"] or []), test["LeafNodeText"]])
                 reason = test.get("Failure", {}).get("Message", "")
