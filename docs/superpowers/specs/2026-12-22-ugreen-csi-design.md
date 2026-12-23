@@ -502,7 +502,9 @@ Two rules for `ListVolumes`:
   kernel has the fix is unknown. Reserved space and the size check remove the common causes, but not a failing
   disk. We cannot fix this from a container.
 - **Late copies.** If a NAS disk stalls **and** the network breaks at the same moment, an old copy of a write
-  could reach the disk after a newer one. The long I/O timeout makes this unlikely but does not rule it out.
+  could reach the disk after a newer one. The long I/O timeout makes this unlikely but does not rule it out. The same
+  can happen after `node abandon` while a disk of the NAS hangs, if Kubernetes gives the volume back to the same node
+  without a detach, and so without the fence. The guide says not to use the command then.
 - **The fence** has a tiny theoretical race in the kernel's code. Closing the connections first makes it very
   unlikely.
 - **Two pods on one node.** `ReadWriteOnce` allows this, and two PostgreSQL servers on one data directory

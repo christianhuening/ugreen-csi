@@ -465,6 +465,10 @@ volume comes back by itself. If only the network was broken, [normally nothing i
 lost](#when-the-network-was-cut). After a restart of the NAS, some of it [can be missing](#what-can-get-lost), but
 you do not lose more than with this command.
 
+**Do not use it if the NAS answers and only one of its disks hangs.** The NAS can then still hold old writes of this
+node, and store them later over newer ones, after a new pod has started. That can damage files. Wait until the disk
+answers. If it does not, restart the NAS: after that, no old write can arrive any more.
+
 **What you accept:** everything that programs on this node have written to the volume, and that has not reached
 the NAS yet, is lost for good. That can include things that were written long ago. PostgreSQL confirms a change
 only after it has reached the NAS, so confirmed changes are normally not among them. Programs that do not wait

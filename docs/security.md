@@ -178,6 +178,8 @@ The driver cannot rule these out.
   the kernel.
 - **Late writes.** If a disk of the NAS hangs and the network breaks at the same moment, an old copy of a write
   could reach the disk after a newer one. Long waiting times make this unlikely, but not impossible.
+  [`node abandon`](operations.md#node-abandon-give-up-what-is-not-written) while a disk of the NAS hangs has the same
+  risk.
 - **Cutting a node off.** The kernel's own code has a tiny gap in which a last write could slip through. The
   agent ends the connection first, which makes this very unlikely.
 - **Two pods on one node.** `ReadWriteOnce` allows that, and two database servers on one volume destroy the
