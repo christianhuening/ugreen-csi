@@ -52,7 +52,7 @@ pub async fn run(
         return Ok(());
     }
 
-    announced.announce(volume);
+    print!("{}", announced.announcement(volume));
     let confirmation = match confirmation {
         Some(confirmation) => confirmation.to_string(),
         None => ask_for_volume()?,
@@ -139,30 +139,30 @@ impl Holdings {
         self.connections.iter().all(is_connection_known) && self.mounts.iter().all(is_mount_known)
     }
 
-    fn announce(&self, volume: VolumeId) {
-        println!("The volume {volume} on this node:");
+    /// What a person has to know before answering.
+    fn announcement(&self, volume: VolumeId) -> String {
+        let mut text = format!("The volume {volume} on this node:\n");
         for connection in &self.connections {
-            println!("  connection {connection}");
+            text += &format!("  connection {connection}\n");
         }
         let (in_pods, others) = self.mount_points();
         for mount_point in others {
-            println!("  mounted at {}", mount_point.display());
+            text += &format!("  mounted at {}\n", mount_point.display());
         }
         for mount_point in in_pods {
-            println!("  used by a pod at {}", mount_point.display());
+            text += &format!("  used by a pod at {}\n", mount_point.display());
         }
-        if self.connections.is_empty() {
-            println!(
-                "\nIts connection is already gone, and everything that had not reached the NAS by then IS LOST. This \
-                 takes away what is left of the volume, so that the node can connect it again."
-            );
+        text += if self.connections.is_empty() {
+            "\nIts connection is already gone, and everything that had not reached the NAS by then IS LOST. This takes \
+             away what is left of the volume, so that the node can connect it again.\n"
         } else {
-            println!(
-                "\nThis deletes the connection. Everything that applications have written and that has not reached \
-                 the NAS yet IS LOST, also if it was written long ago. If the NAS can come back, wait for it \
-                 instead: then nothing gets lost."
-            );
-        }
+            "\nThis deletes the connection. Everything that applications have written and that has not reached the NAS \
+             yet IS LOST, also if it was written long ago.\n\
+             If the NAS can come back, wait for it instead: the volume then comes back by itself. If only the network \
+             was interrupted, nothing gets lost then. After a restart of the NAS, what had not reached it is lost in \
+             any case.\n"
+        };
+        text
     }
 }
 
@@ -245,6 +245,39 @@ mod tests {
         ] {
             assert!(!changed.is_part_of(&announced));
         }
+    }
+
+    /// After a restart of the NAS, the node drops the old disk together with everything that was still waiting for it.
+    /// So waiting saves everything only if the NAS has kept running.
+    #[test]
+    fn announcement_does_not_promise_more_than_waiting_can_save() {
+        let holdings = |connections: &[Connection]| Holdings {
+            connections: connections.to_vec(),
+            mounts: vec![mount(STAGING, 1), mount(POD, 1)],
+        };
+        let volume = attachment(1).export.volume;
+        let connected =
+            holdings(&[connection(1, ControllerState::Connecting)]).announcement(volume);
+        let gone = holdings(&[]).announcement(volume);
+        for text in [&connected, &gone] {
+            assert!(text.contains(&volume.to_string()), "{text}");
+            assert!(
+                text.contains(&format!("  mounted at {STAGING}\n")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("  used by a pod at {POD}\n")),
+                "{text}"
+            );
+            assert!(text.contains("IS LOST"), "{text}");
+        }
+        for promise in [
+            "If only the network was interrupted, nothing gets lost then.",
+            "After a restart of the NAS, what had not reached it is lost in any case.",
+        ] {
+            assert!(connected.contains(promise), "{connected}");
+        }
+        assert!(!gone.contains("nothing gets lost"), "{gone}");
     }
 
     #[test]

@@ -1,0 +1,71 @@
+name: Something does not work
+description: Report a mistake in ugreen-csi, or a message that you cannot explain.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for your report. Perhaps [the list of messages](https://github.com/christianhuening/ugreen-csi/blob/main/docs/operations.md#messages) has the answer already.
+
+        **This page is public. Do not post**
+        - the file `kubernetes-secret.yaml`, certificates or keys. Whoever has them can delete all of your volumes,
+        - IP addresses, host names and user names. Replace them, for example with 192.0.2.10,
+        - passwords or data from your volumes.
+
+        Is it a security problem? Then please [report it privately](https://github.com/christianhuening/ugreen-csi/security/advisories/new).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead? Copy messages as text.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of ugreen-csi
+      description: The tag of the image in your Compose file, and the version of the chart from `helm list --all-namespaces`. The program itself does not show the number of a test version.
+      placeholder: 0.1.0-test.12 on the NAS, 0.1.0-test.12 in the cluster
+    validations:
+      required: true
+  - type: input
+    id: nas
+    attributes:
+      label: Model of the NAS, UGOS version and kernel
+      description: UGOS shows the first two. `uname -r` on the NAS shows the kernel.
+      placeholder: DXP4800 Plus, UGOS 1.21.1.0016, kernel 6.18.15
+    validations:
+      required: true
+  - type: input
+    id: cluster
+    attributes:
+      label: Kubernetes, operating system and kernel of the nodes
+      description: "`kubectl get nodes --output wide` shows all three. Leave the names and addresses out."
+      placeholder: k3s v1.37.3, Debian 13, kernel 6.12
+    validations:
+      required: true
+  - type: textarea
+    id: agent-status
+    attributes:
+      label: Output of `agent status`
+      description: "On the NAS: `sudo docker exec ugreen-csi-agent ugreen-csi agent status`. Replace IP addresses, and names that you do not want to show."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        The part around the time of the problem, as far as you have it. Look for addresses and names before you post it.
+        - `sudo docker logs --tail 200 ugreen-csi-agent`
+        - `kubectl --namespace ugreen-csi logs deployment/ugreen-csi-controller --container driver --tail 200`
+        - `kubectl --namespace ugreen-csi logs POD --container driver --tail 200`, for the node pod on the node of the problem
+      render: text
+  - type: checkboxes
+    id: nothing-secret
+    attributes:
+      label: Before you send it
+      options:
+        - label: I have removed certificates, keys, passwords, IP addresses and private names.
+          required: true

@@ -3141,6 +3141,71 @@ mod tests {
         }
     }
 
+    /// The way that `docs/operations.md` describes, because `delete` refuses such a volume: the owner stops the agent, moves
+    /// the volume's directory away, starts the agent, and puts the data into a new volume.
+    #[tokio::test]
+    async fn owner_can_take_the_data_of_a_volume_with_a_damaged_record_into_a_new_one() {
+        let nas = TestNas::new();
+        let agent = nas.start_agent().await;
+        let damaged = created(&agent, "damaged").await;
+        let export = agent.attach(damaged, "node-1").await.unwrap().export;
+        let mut content = fs::read(nas.data_path(damaged)).unwrap();
+        *content.last_mut().unwrap() = b'x';
+        fs::write(nas.data_path(damaged), &content).unwrap();
+        fs::write(nas.volume_directory(damaged).join("volume.json"), "{").unwrap();
+        nas.observer.observation().strays.insert(export.to_string());
+
+        let away = nas.directory.path().join("away");
+        fs::rename(nas.volume_directory(damaged), &away).unwrap();
+        let agent = nas.started_agent().await;
+        assert_eq!(nas.exports(), []);
+        assert!(agent.list().await.unwrap().is_empty());
+        // Kubernetes takes this for a finished detach and a finished deletion.
+        let detached = agent.detach(damaged, Some("node-1")).await;
+        assert_eq!(detached, Err(AgentError::NotFound));
+        assert_eq!(agent.delete(damaged).await, Err(AgentError::NotFound));
+
+        let new = created(&agent, "new").await;
+        agent.attach(new, "node-1").await.unwrap();
+        agent.detach(new, Some("node-1")).await.unwrap();
+        fs::rename(away.join("data.img"), nas.data_path(new)).unwrap();
+        agent.attach(new, "node-1").await.unwrap();
+        assert!(fs::read(nas.data_path(new)).unwrap() == content);
+        nas.assert_consistent(&agent).await;
+    }
+
+    /// Every attachment changes the record, so a copy is nearly always older than the volume.
+    #[tokio::test]
+    async fn old_copy_of_a_damaged_record_helps_as_long_as_the_volume_has_not_grown() {
+        let nas = TestNas::new();
+        let agent = nas.start_agent().await;
+        let id = created(&agent, "pvc-1").await;
+        let record_path = nas.volume_directory(id).join("volume.json");
+        let copy = fs::read(&record_path).unwrap();
+        for _ in 0..2 {
+            agent.attach(id, "node-1").await.unwrap();
+            agent.detach(id, Some("node-1")).await.unwrap();
+        }
+        let last = agent.attach(id, "node-1").await.unwrap().export;
+        nas.observer.observation().strays.insert(last.to_string());
+
+        fs::write(&record_path, &copy).unwrap();
+        let agent = nas.started_agent().await;
+        // The old node is cut off first.
+        assert_eq!(nas.exports(), []);
+        agent.attach(id, "node-2").await.unwrap();
+        nas.assert_consistent(&agent).await;
+
+        agent.detach(id, Some("node-2")).await.unwrap();
+        agent.expand(id, LARGER_SIZE).await.unwrap();
+        fs::write(&record_path, &copy).unwrap();
+        let agent = nas.started_agent().await;
+        let error = agent.attach(id, "node-1").await.unwrap_err();
+        assert!(matches!(error, AgentError::BackingFile(_)), "{error}");
+        // `delete` accepts a file with the wrong size.
+        agent.delete(id).await.unwrap();
+    }
+
     #[tokio::test]
     async fn failed_write_back_blocks_the_next_attach_also_after_a_restart() {
         let mut nas = TestNas::new();

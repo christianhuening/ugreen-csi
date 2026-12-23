@@ -12,16 +12,17 @@ second and third do. Have a backup before you go further than the first.
 
 - A UGREEN NAS with an x86 processor, UGREEN's Docker app, and SSH switched on. Your account must be allowed to
   use `sudo`.
-- For steps 2 and 3: a second Linux machine in the same network, with the package `nvme-cli` (Debian, Ubuntu,
-  Raspberry Pi OS: `sudo apt install nvme-cli`). `sudo modprobe nvme_tcp` has to work there. A virtual machine
-  is fine, if it has an address of its own in your network.
+- For steps 2 and 3: a second Linux machine in the same network, with the package `nvme-cli` (Debian, Ubuntu:
+  `sudo apt install nvme-cli`). `sudo modprobe nvme_tcp` has to work there. It does not with Raspberry Pi OS,
+  whose kernel lacks this module. A virtual machine is fine, if it has an address of its own in your network.
 
 In the examples the NAS has the address 192.0.2.10 and the second machine 192.0.2.11. Use your own.
 
-Copy the script to the NAS and log in:
+Download the script to your computer, copy it to the NAS and log in:
 
 ```
-scp scripts/nas-check.sh admin@192.0.2.10:
+curl --fail --remote-name https://raw.githubusercontent.com/christianhuening/ugreen-csi/main/scripts/nas-check.sh
+scp nas-check.sh admin@192.0.2.10:
 ssh admin@192.0.2.10
 ```
 

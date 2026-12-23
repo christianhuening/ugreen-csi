@@ -14,6 +14,9 @@ use ugreen_csi::controller;
 use ugreen_csi::names::{ExportName, VolumeId};
 use ugreen_csi::node::{self, NodeSettings, abandon, helper};
 
+#[cfg(test)]
+mod documents;
+
 /// Block volumes from a UGREEN NAS for Kubernetes (unofficial).
 #[derive(Parser)]
 #[command(version, disable_help_subcommand = true)]

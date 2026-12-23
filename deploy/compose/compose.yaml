@@ -1,6 +1,12 @@
 # ugreen-csi: the part that runs on the NAS. It keeps the volumes of a Kubernetes cluster as files and serves them to
 # the cluster's nodes. Unofficial. Not affiliated with UGREEN.
 #
+# These are the steps in short. The installation guide explains them, and what you should see after each:
+# https://github.com/christianhuening/ugreen-csi/blob/main/docs/installation.md
+#
+# There is no release yet, only versions for tests, such as 0.1.0-test.12. The guide says where to find the newest.
+# Write it in place of 0.1.0, in step 2 and in the line "image".
+#
 # 1. Choose a directory for the volumes. It must lie directly on an ext4 volume of the NAS (/volume1, /volume2, ...),
 #    not in a shared folder, and must not be used for anything else. If it is not /volume1/ugreen-csi, change it here:
 
@@ -19,7 +25,11 @@ x-directory: &directory /volume1/ugreen-csi
 #    The settings are then in the file agent.toml in that directory. To change them later, for example for a new node,
 #    edit that file and restart this container.
 #
-# 3. Start this file as a project in UGREEN's Docker app.
+# 3. Start this file:
+#
+#      sudo docker compose --file compose.yaml up --detach
+#
+#    Nobody has tried yet whether UGREEN's Docker app can start it as a project.
 #
 # 4. Ask whether everything is as it should be. Do that again after every update of UGOS or of the Docker app:
 #
@@ -28,8 +38,8 @@ x-directory: &directory /volume1/ugreen-csi
 # 5. Copy kubernetes-secret.yaml from the directory to the computer from which you manage the cluster. Whoever has
 #    this file can delete all volumes, so remove the copy when the cluster has it. Then install the Helm chart.
 #
-# You can stop, update and restart this container at any time: volumes in use keep working. Nothing below has to be
-# changed.
+# You can stop, update and restart this container at any time: volumes in use keep working. Except for the version,
+# nothing below has to be changed.
 
 services:
   agent:
