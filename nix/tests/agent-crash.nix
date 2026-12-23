@@ -62,6 +62,8 @@ in
         client.wait_until_succeeds("[ $(wc --lines < /tmp/flushed) -ge 100 ]", timeout=SOON)
         # As if the NAS volume were not mounted after the restart.
         nas.succeed(f"mv {DIRECTORY}/marker.json {DIRECTORY}/marker.away", f"sync {DIRECTORY}")
+        # Nobody can read afterwards what the kernel has reported.
+        t.assertEqual(kernel_problems(), "")
         nas.crash()
         nas.start()
         nas.wait_for_unit("multi-user.target")

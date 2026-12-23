@@ -19,11 +19,13 @@ class CsiError(Exception):
         self.message = message
 
 
-def call_csi(node: BaseMachine, method: str, request: dict, seconds: int = 120) -> dict:
+def call_csi(
+    node: BaseMachine, method: str, request: dict, seconds: int = 120, socket: str = CSI_SOCKET
+) -> dict:
     """Calls for example `Node/NodeStageVolume` and returns the answer. Like Kubernetes, gives up after two minutes."""
     command = (
         f"grpcurl -plaintext -unix -max-time {seconds} -import-path {CSI_INTERFACE} -proto csi.proto"
-        f" -d {shlex.quote(json.dumps(request))} {CSI_SOCKET} csi.v1.{method} 2>&1"
+        f" -d {shlex.quote(json.dumps(request))} {socket} csi.v1.{method} 2>&1"
     )
     status, output = node.execute(command, timeout=timedelta(seconds=seconds + 30))
     if status == 0:
@@ -44,7 +46,7 @@ class Volume:
         mount = {"fs_type": "ext4"}
         if group is not None:
             mount["volume_mount_group"] = str(group)
-        self.capability = {"mount": mount, "access_mode": {"mode": "SINGLE_NODE_MULTI_WRITER"}}
+        self.capability: dict = {"mount": mount, "access_mode": {"mode": "SINGLE_NODE_MULTI_WRITER"}}
 
     def attachment(self, export: Export) -> dict:
         """What Kubernetes gets from the controller and passes on to the node."""
@@ -68,13 +70,14 @@ class Volume:
         }
         call_csi(self.node, "Node/NodeStageVolume", request, seconds)
 
-    def publish(self, export: Export, target: str) -> None:
+    def publish(self, export: Export, target: str, read_only: bool = False) -> None:
         request = {
             "volume_id": self.volume_id,
             "publish_context": self.attachment(export),
             "staging_target_path": self.staging,
             "target_path": target,
             "volume_capability": self.capability,
+            "readonly": read_only,
         }
         call_csi(self.node, "Node/NodePublishVolume", request)
 

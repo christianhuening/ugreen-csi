@@ -26,12 +26,8 @@ in
   testScript = ''
     ${builtins.readFile ../vm/exports.py}
     ${builtins.readFile ../vm/agent.py}
+    ${builtins.readFile ../vm/disk.py}
     import time
-
-    DISK = "/dev/disk/by-id/virtio-volume1"
-    # One MiB, in sectors.
-    SPOT_LENGTH = 2048
-
 
     # The brackets keep pgrep from finding the shell that runs it.
     FIND_WORKERS = "pgrep --full '[a]gent fence-worker'"
@@ -42,51 +38,10 @@ in
         return nas.succeed(f"{FIND_WORKERS} || true").split()
 
 
-    def find_spot(file: str) -> tuple[int, int]:
-        """Finds a MiB of a file that lies in one piece on the disk.
-
-        Returns where it starts, in the file in MiB and on the disk in sectors.
-        """
-        extents = nas.succeed(f"filefrag -v -b512 {file}")
-        for extent in re.finditer(r"^ *\d+: +(\d+)\.\. *(\d+): +(\d+)\.\.", extents, re.MULTILINE):
-            first, last, on_disk = map(int, extent.groups())
-            mebibyte = -(-first // SPOT_LENGTH)
-            start = mebibyte * SPOT_LENGTH
-            if start + SPOT_LENGTH <= last + 1:
-                return mebibyte, on_disk + start - first
-        raise AssertionError(extents)
-
-
-    def change_disk(spot: int, target: str) -> None:
-        """Puts a target of the device mapper under the spot of the disk that starts at this sector."""
-        end = spot + SPOT_LENGTH
-        table = "\n".join([
-            f"0 {spot} linear {DISK} 0",
-            f"{spot} {SPOT_LENGTH} {target}",
-            f"{end} {disk_size - end} linear {DISK} {end}",
-        ])
-        nas.succeed(
-            f"cat > /tmp/table << 'END'\n{table}\nEND",
-            # The options keep dmsetup itself from waiting for the file system.
-            "dmsetup suspend --noflush --nolockfs volume1",
-            "dmsetup load volume1 /tmp/table",
-            "dmsetup resume volume1",
-        )
-
-
-    def heal_disk(spot: int) -> None:
-        change_disk(spot, f"linear {DISK} {spot}")
-
-
     set_up(NAS_ADDRESS)
 
     with subtest("the agent works on a disk that can be disturbed"):
-        disk_size = int(nas.succeed(f"blockdev --getsz {DISK}"))
-        nas.succeed(
-            "umount /volume1",
-            f"echo 0 {disk_size} linear {DISK} 0 | dmsetup create volume1",
-            "mount /dev/mapper/volume1 /volume1",
-        )
+        put_volume_on_mapper()
         set_up_agent()
 
     with subtest("a volume on a disk that hangs is not reported as detached"):

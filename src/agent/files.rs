@@ -237,6 +237,8 @@ pub struct VolumeFiles {
     pub(crate) margin: FreeSpaceMargin,
     /// Reserves a range of a file without changing its size. A field so that tests can let it fail.
     pub(super) reserve: ReserveSpace,
+    /// Gives a directory another name. A field so that tests can let it fail.
+    rename: fn(&Path, &Path) -> io::Result<()>,
     /// Puts the names in a directory safely on disk. A field so that tests can let it fail.
     pub(super) sync_directory: fn(&Path) -> io::Result<()>,
     /// Puts the content of a data file safely on disk. A field so that tests can let it fail.
@@ -269,6 +271,7 @@ impl VolumeFiles {
             spare_path: root.join(SPARE_FILE),
             margin: FreeSpaceMargin::STANDARD,
             reserve,
+            rename: |old_path, new_path| fs::rename(old_path, new_path),
             sync_directory: |directory| File::open(directory)?.sync_all(),
             sync_data: File::sync_all,
             store_record: record::store,
@@ -370,21 +373,27 @@ impl VolumeFiles {
     /// on before another call has succeeded.
     pub fn store(&self, record: &VolumeRecord) -> Result<(), FilesError> {
         let directory = self.volume_directory(record.id);
-        let store = || {
+        self.with_help_of_spare(|| {
             self.steps.around("store the record", || {
                 (self.store_record)(&directory, record)
             })
-        };
-        let mut stored = store();
+        })
+        .map_err(store_error(&directory))
+    }
+
+    /// Makes a change that needs a few blocks at most. If the NAS volume is completely full, it gets them from the
+    /// spare file.
+    fn with_help_of_spare(&self, change: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        let mut changed = change();
         // Until the spare file is complete again. Whoever needs it at the same time waits for that.
         let spare = self.lock_spare();
-        if stored.as_ref().is_err_and(is_lack_of_space) {
+        if changed.as_ref().is_err_and(is_lack_of_space) {
             self.give_back_part_of_spare(&spare);
-            stored = store();
+            changed = change();
         }
-        // The record matters more. The next change tries it again.
+        // The change matters more. The next one tries it again.
         self.fill_spare(&spare).ok();
-        stored.map_err(store_error(&directory))
+        changed
     }
 
     /// Whether the spare file is there with at least three quarters of its space. If not, the owner should be
@@ -682,9 +691,13 @@ impl VolumeFiles {
     /// Renames a directory among the volumes. Afterwards the new name is safely on disk. After an error the
     /// directory has its old name, except after [`FilesError::StateUnknown`].
     fn rename_durably(&self, old_path: &Path, new_path: &Path) -> Result<(), FilesError> {
-        self.steps
-            .around("rename the directory", || fs::rename(old_path, new_path))
-            .map_err(system_error("rename", old_path))?;
+        // The list of names can need another block for the new one, also on a full NAS volume, on which the owner
+        // deletes a volume to make room.
+        self.with_help_of_spare(|| {
+            self.steps
+                .around("rename the directory", || (self.rename)(old_path, new_path))
+        })
+        .map_err(system_error("rename", old_path))?;
         (self.sync_directory)(&self.volumes_directory).map_err(|source| {
             let path = self.volumes_directory.clone();
             match fs::rename(new_path, old_path) {
@@ -1334,28 +1347,28 @@ mod tests {
         );
     }
 
-    /// Takes every free block of a file system, as other data on the NAS volume can.
-    fn fill_up(path: &Path) {
-        let mut file = File::options()
+    /// Takes every free block of a file system, as other data on the NAS volume can. Can be repeated.
+    fn fill_up(other_data: &Path) {
+        fs::create_dir_all(other_data).unwrap();
+        let mut large_file = File::options()
             .append(true)
             .create(true)
-            .open(path)
+            .open(other_data.join("large"))
             .unwrap();
+        // ext4 frees some blocks only a moment after the call that did not need them any more. And the last block is
+        // of no use to the large file when that would also need one for the list of its blocks.
         loop {
-            let old_length = length(path);
-            while file.write_all(&[7; 4096]).is_ok() {}
-            // Afterwards ext4 may have a little more room, because it counts with more blocks than it needs.
-            file.sync_all().unwrap();
-            if length(path) == old_length {
+            while large_file.write_all(&[7; 4096]).is_ok() {}
+            large_file.sync_all().unwrap();
+            let small_file = other_data.join(entries(other_data).len().to_string());
+            let one_more_block =
+                fs::write(&small_file, "x").and_then(|()| File::open(&small_file)?.sync_all());
+            if let Err(error) = one_more_block {
+                assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+                fs::remove_file(&small_file).unwrap();
                 break;
             }
         }
-        let new_path = path.with_extension("new");
-        let error = fs::write(&new_path, "x")
-            .and_then(|()| File::open(&new_path)?.sync_all())
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-        fs::remove_file(&new_path).unwrap();
     }
 
     /// The record on disk of the volume whose data file this is.
@@ -1873,6 +1886,24 @@ mod tests {
         }
     }
 
+    /// The new name can need another block in the directory of all volumes. nix/tests/failures-full-disk.nix shows it
+    /// on ext4.
+    #[test]
+    fn delete_uses_the_spare_when_the_volume_is_full() {
+        let mut agent = TestAgent::new();
+        let record = agent.created("pvc-1", 16 * MEBIBYTE);
+        agent.files.rename = |old_path, new_path| {
+            if allocated_bytes(&spare_beside(old_path)) >= MEBIBYTE {
+                return Err(Errno::NOSPC.into());
+            }
+            fs::rename(old_path, new_path)
+        };
+        agent.files.delete(record.id).unwrap();
+        assert_eq!(agent.stored(), []);
+        assert_eq!(entries(&agent.files.volumes_directory), [""; 0]);
+        agent.assert_complete_spare();
+    }
+
     /// All space that is given back is lost at once, as if another program kept writing.
     #[test]
     fn spare_lasts_for_several_changes_when_other_data_takes_its_space() {
@@ -2247,7 +2278,7 @@ mod tests {
         // Deleting a volume makes room.
         files.delete(changed.id).unwrap();
         agent.assert_complete_spare();
-        fs::remove_file(&other_data).unwrap();
+        fs::remove_dir_all(&other_data).unwrap();
     }
 
     #[test]

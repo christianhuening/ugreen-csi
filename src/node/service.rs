@@ -74,8 +74,9 @@ impl<ThisMachine: Machine> Node for NodeService<ThisMachine> {
     ) -> Result<Response<NodeUnstageVolumeResponse>, Status> {
         let request = request.into_inner();
         let log = CallLog::for_volume("NodeUnstageVolume", &request.volume_id);
+        // The path first: a missing one makes the request invalid, also if the ID is not one of ours.
         let staging = absolute_path(&request.staging_target_path, "staging target path");
-        let (volume, staging) = match both(volume_id(&request.volume_id), staging) {
+        let (staging, volume) = match both(staging, volume_id(&request.volume_id)) {
             Ok(parsed) => parsed,
             Err(status) => return log.finish(Err(status)),
         };
@@ -112,7 +113,7 @@ impl<ThisMachine: Machine> Node for NodeService<ThisMachine> {
         let request = request.into_inner();
         let log = CallLog::for_volume("NodeUnpublishVolume", &request.volume_id);
         let target = absolute_path(&request.target_path, "target path");
-        let (volume, target) = match both(volume_id(&request.volume_id), target) {
+        let (target, volume) = match both(target, volume_id(&request.volume_id)) {
             Ok(parsed) => parsed,
             Err(status) => return log.finish(Err(status)),
         };
@@ -290,8 +291,7 @@ impl<ThisMachine: Machine> NodeService<ThisMachine> {
         &self,
         request: &NodeGetVolumeStatsRequest,
     ) -> Result<NodeGetVolumeStatsResponse, Status> {
-        let volume = volume_id(&request.volume_id)?;
-        let path = path_of_mounted_volume(&request.volume_path)?;
+        let (volume, path) = mounted_volume(&request.volume_id, &request.volume_path)?;
         let statistics = volume::statistics(&*self.machine, volume, &path).await?;
         Ok(NodeGetVolumeStatsResponse {
             usage: usage(&statistics),
@@ -309,8 +309,7 @@ struct ExpandCall {
 
 impl ExpandCall {
     fn parse(request: &NodeExpandVolumeRequest) -> Result<Self, Status> {
-        let volume = volume_id(&request.volume_id)?;
-        let mut path = path_of_mounted_volume(&request.volume_path)?;
+        let (volume, mut path) = mounted_volume(&request.volume_id, &request.volume_path)?;
         // The pod's directory can be read-only although the volume is not.
         if !request.staging_target_path.is_empty() {
             path = path_of_mounted_volume(&request.staging_target_path)?;
@@ -383,11 +382,17 @@ fn absolute_path(text: &str, field: &str) -> Result<PathBuf, Status> {
     Ok(path)
 }
 
-/// For calls that ask about a volume that is already mounted. Nothing is ever mounted at a relative path.
-fn path_of_mounted_volume(text: &str) -> Result<PathBuf, Status> {
-    if text.is_empty() {
+/// For calls that ask about a volume that is already mounted. If one of the fields is missing, the request is invalid,
+/// whatever the other one says.
+fn mounted_volume(volume_id_text: &str, path: &str) -> Result<(VolumeId, PathBuf), Status> {
+    if path.is_empty() {
         return Err(missing("volume path"));
     }
+    Ok((volume_id(volume_id_text)?, path_of_mounted_volume(path)?))
+}
+
+/// Nothing is ever mounted at a relative path.
+fn path_of_mounted_volume(text: &str) -> Result<PathBuf, Status> {
     let path = PathBuf::from(text);
     if !path.is_absolute() {
         return Err(VolumeError::NotMounted(path).into());
@@ -844,9 +849,10 @@ mod tests {
             ("", POD, Code::InvalidArgument),
             (volume.as_str(), "", Code::InvalidArgument),
             (volume.as_str(), OTHER_POD, Code::NotFound),
-            // csi-sanity asks with these two.
+            // csi-sanity asks with these three.
             (volume.as_str(), "some/path", Code::NotFound),
             ("fake-vol-id", "some/path", Code::NotFound),
+            ("fake-vol-id", "", Code::InvalidArgument),
         ] {
             let statistics = NodeGetVolumeStatsRequest {
                 volume_id: volume_id.to_string(),
@@ -876,6 +882,33 @@ mod tests {
         let units: Vec<Unit> = usage.iter().map(VolumeUsage::unit).collect();
         assert_eq!(units, [Unit::Bytes, Unit::Inodes]);
         assert!(usage[0].total > 0 && usage[0].used + usage[0].available <= usage[0].total);
+    }
+
+    /// Also if the other field names no volume of this driver, as in csi-sanity.
+    #[tokio::test]
+    async fn taking_a_volume_away_needs_its_id_and_its_path() {
+        let service = service_on(FakeMachine::with_volume(1, &[POD]));
+        let volume = VOLUME.to_string();
+        for (volume_id, path, code) in [
+            ("", POD, Code::InvalidArgument),
+            (volume.as_str(), "", Code::InvalidArgument),
+            ("fake-vol-id", "", Code::InvalidArgument),
+            ("fake-vol-id", POD, Code::NotFound),
+        ] {
+            let unpublish = NodeUnpublishVolumeRequest {
+                volume_id: volume_id.to_string(),
+                target_path: path.to_string(),
+            };
+            let status = service.node_unpublish_volume(Request::new(unpublish)).await;
+            assert_eq!(status.unwrap_err().code(), code, "{volume_id} {path}");
+            let unstage = NodeUnstageVolumeRequest {
+                volume_id: volume_id.to_string(),
+                staging_target_path: path.to_string(),
+            };
+            let status = service.node_unstage_volume(Request::new(unstage)).await;
+            assert_eq!(status.unwrap_err().code(), code, "{volume_id} {path}");
+        }
+        assert_eq!(service.machine.done(), [""; 0]);
     }
 
     #[tokio::test]

@@ -211,10 +211,10 @@ impl ControllerService {
         &self,
         request: ValidateVolumeCapabilitiesRequest,
     ) -> Result<ValidateVolumeCapabilitiesResponse, Status> {
-        let volume = volume_id(&request.volume_id)?.to_string();
         if request.volume_capabilities.is_empty() {
             return Err(missing("volume capability"));
         }
+        let volume = volume_id(&request.volume_id)?.to_string();
         let volumes = self.agent.list_volumes().await?;
         if !volumes.iter().any(|existing| existing.volume_id == volume) {
             return Err(no_such_volume(&volume));
@@ -279,7 +279,6 @@ impl ControllerService {
         &self,
         request: &ControllerExpandVolumeRequest,
     ) -> Result<ControllerExpandVolumeResponse, Status> {
-        let volume = volume_id(&request.volume_id)?;
         let range = request
             .capacity_range
             .filter(|range| *range != CapacityRange::default())
@@ -287,6 +286,7 @@ impl ControllerService {
         if let Some(capability) = &request.volume_capability {
             check_capability(capability)?;
         }
+        let volume = volume_id(&request.volume_id)?;
         let expanded = self
             .agent
             .expand_volume(volume, size_to_request(&range)?)
@@ -312,7 +312,8 @@ fn require(value: &str, name: &str) -> Result<(), Status> {
     Ok(())
 }
 
-/// An ID that this driver would not write belongs to no volume.
+/// An ID that this driver would not write belongs to no volume. To be checked after the other fields: a request that
+/// lacks one is invalid, whatever its ID looks like.
 fn volume_id(text: &str) -> Result<VolumeId, Status> {
     require(text, "volume ID")?;
     text.parse().map_err(|_invalid| no_such_volume(text))
@@ -1043,8 +1044,12 @@ mod tests {
 
         let without_volume = validation("", vec![usual_capability()]);
         assert_code(sidecars.validate(without_volume).await, missing);
-        let without_capabilities = validation(&volume, vec![]);
-        assert_code(sidecars.validate(without_capabilities).await, missing);
+        // Also if the ID is not one of ours.
+        for volume in [&volume, "not-one-of-our-ids"] {
+            assert_code(sidecars.expand(expansion(volume, None)).await, missing);
+            let without_capabilities = validation(volume, vec![]);
+            assert_code(sidecars.validate(without_capabilities).await, missing);
+        }
     }
 
     /// Ignoring one of these would give the user something else than what they asked for.
