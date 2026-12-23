@@ -691,7 +691,7 @@ it may not understand what the newer one has written.
 On the NAS, in the directory of your Compose file and with your version:
 
 ```
-sed --in-place 's|christianhuening/ugreen-csi:[^ ]*|christianhuening/ugreen-csi:0.1.0-test.12|' compose.yaml
+sed --in-place 's|christianhuening/ugreen-csi:[^ ]*|christianhuening/ugreen-csi:0.1.0-test.14|' compose.yaml
 sudo docker compose --file compose.yaml up --detach
 sudo docker exec ugreen-csi-agent ugreen-csi agent status
 ```
@@ -699,7 +699,7 @@ sudo docker exec ugreen-csi-agent ugreen-csi agent status
 On your computer, with the same settings as at the installation, or with your `--values` file:
 
 ```
-helm upgrade ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.12 \
+helm upgrade ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.14 \
   --namespace ugreen-csi --set storage.address=192.0.2.10
 kubectl --namespace ugreen-csi rollout status daemonset/ugreen-csi-node --timeout=15m
 kubectl --namespace ugreen-csi rollout status deployment/ugreen-csi-controller --timeout=5m

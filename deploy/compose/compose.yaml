@@ -4,7 +4,7 @@
 # These are the steps in short. The installation guide explains them, and what you should see after each:
 # https://github.com/christianhuening/ugreen-csi/blob/main/docs/installation.md
 #
-# There is no release yet, only versions for tests, such as 0.1.0-test.12. The guide says where to find the newest.
+# There is no release yet, only versions for tests, such as 0.1.0-test.14. The guide says where to find the newest.
 # Write it in place of 0.1.0, in step 2 and in the line "image".
 #
 # 1. Choose a directory for the volumes. It must lie directly on an ext4 volume of the NAS (/volume1, /volume2, ...),

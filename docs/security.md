@@ -140,7 +140,7 @@ On the NAS, with your version and your addresses:
 
 ```
 sudo docker run --rm --network host --volume /volume1/ugreen-csi-new:/volume1/ugreen-csi-new \
-  ghcr.io/christianhuening/ugreen-csi:0.1.0-test.12 agent init --directory /volume1/ugreen-csi-new \
+  ghcr.io/christianhuening/ugreen-csi:0.1.0-test.14 agent init --directory /volume1/ugreen-csi-new \
   --storage-address 192.0.2.10 --client 192.0.2.11 --client 192.0.2.12
 sudo cp -r /volume1/ugreen-csi-new/tls/. /volume1/ugreen-csi/tls/
 sudo cp /volume1/ugreen-csi-new/kubernetes-secret.yaml /volume1/ugreen-csi/kubernetes-secret.yaml
