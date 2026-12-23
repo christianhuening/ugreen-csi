@@ -22,7 +22,7 @@ let
     snakeOilEd25519PublicKey
     ;
 
-  # The version that the guide uses in its examples, for example 0.1.0-test.14.
+  # The version that the guide uses in its examples, for example 0.1.0-test.19.
   version = lib.head (
     lib.concatMap (
       line:

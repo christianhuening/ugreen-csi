@@ -73,7 +73,7 @@ for a NAS with the address 192.0.2.10 and two nodes:
 
    ```
    sudo docker run --rm --network host --volume /volume1/ugreen-csi:/volume1/ugreen-csi \
-     ghcr.io/christianhuening/ugreen-csi:0.1.0-test.14 agent init --directory /volume1/ugreen-csi \
+     ghcr.io/christianhuening/ugreen-csi:0.1.0-test.19 agent init --directory /volume1/ugreen-csi \
      --storage-address 192.0.2.10 --client 192.0.2.11 --client 192.0.2.12
    sudo docker compose --file compose.yaml up --detach
    sudo docker exec ugreen-csi-agent ugreen-csi agent status
@@ -85,7 +85,7 @@ for a NAS with the address 192.0.2.10 and two nodes:
    kubectl create namespace ugreen-csi
    kubectl label namespace ugreen-csi pod-security.kubernetes.io/enforce=privileged
    kubectl --namespace ugreen-csi apply --filename kubernetes-secret.yaml
-   helm install ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.14 \
+   helm install ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.19 \
      --namespace ugreen-csi --set storage.address=192.0.2.10
    ```
 
@@ -132,7 +132,7 @@ for example e2fsprogs, kmod and nftables. The image has the list of all of them,
 addresses of their sources. This copies it to the directory `ugreen-csi`:
 
 ```
-docker create --name ugreen-csi-licences ghcr.io/christianhuening/ugreen-csi:0.1.0-test.14
+docker create --name ugreen-csi-licences ghcr.io/christianhuening/ugreen-csi:0.1.0-test.19
 docker cp ugreen-csi-licences:/share/licenses/ugreen-csi .
 docker rm ugreen-csi-licences
 ```

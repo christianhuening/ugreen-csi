@@ -10,7 +10,7 @@ you want to report a security problem, without any details, and wait for an answ
 
 Helpful are
 
-- the version, which is the tag of the container image, for example `0.1.0-test.12`,
+- the version, which is the tag of the container image, for example `0.1.0-test.19`,
 - what somebody can do with the problem, and what they need for it,
 - the steps that show it.
 

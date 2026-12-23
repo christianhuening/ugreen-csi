@@ -25,7 +25,7 @@ body:
     attributes:
       label: Version of ugreen-csi
       description: The tag of the image in your Compose file, and the version of the chart from `helm list --all-namespaces`. The program itself does not show the number of a test version.
-      placeholder: 0.1.0-test.12 on the NAS, 0.1.0-test.12 in the cluster
+      placeholder: 0.1.0-test.19 on the NAS, 0.1.0-test.19 in the cluster
     validations:
       required: true
   - type: input

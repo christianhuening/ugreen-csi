@@ -140,7 +140,7 @@ If you add or change a message that a user can see, change [the list of messages
 
 CI runs all tests after every push. If everything has passed on the branch `main` or `v1`, it publishes a
 version for tests: a container image for amd64 and arm64, and a Helm chart. The name is
-`<version>-test.<number of the run>`, for example `0.1.0-test.14`. The summary of the run says how to install
+`<version>-test.<number of the run>`, for example `0.1.0-test.19`. The summary of the run says how to install
 it.
 
 - A published version never changes, and there is no version with a moving name such as `latest`.

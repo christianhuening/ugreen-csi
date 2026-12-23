@@ -53,7 +53,7 @@ A published version never changes. Every version has a container image and a Hel
 together. So **use the same version in three places**: in the command `agent init`, in the Compose file and for
 the chart.
 
-In this guide the version is `0.1.0-test.14`. That is only an example. Replace it with yours.
+In this guide the version is `0.1.0-test.19`. That is only an example. Replace it with yours.
 
 **Do not use a version before `0.1.0-test.14`.** With an older one, data can get lost when k3s or the kubelet restarts
 while a pod ends.
@@ -197,7 +197,7 @@ these addresses will reach the volumes:
 <!-- test: agent-init on nas -->
 ```
 sudo docker run --rm --network host --volume /volume1/ugreen-csi:/volume1/ugreen-csi \
-  ghcr.io/christianhuening/ugreen-csi:0.1.0-test.14 agent init --directory /volume1/ugreen-csi \
+  ghcr.io/christianhuening/ugreen-csi:0.1.0-test.19 agent init --directory /volume1/ugreen-csi \
   --storage-address 192.0.2.10 --client 192.0.2.11 --client 192.0.2.12
 ```
 
@@ -219,7 +219,7 @@ Put your version into it:
 
 <!-- test: compose-version on nas -->
 ```
-sed --in-place 's|christianhuening/ugreen-csi:[^ ]*|christianhuening/ugreen-csi:0.1.0-test.14|' compose.yaml
+sed --in-place 's|christianhuening/ugreen-csi:[^ ]*|christianhuening/ugreen-csi:0.1.0-test.19|' compose.yaml
 grep image: compose.yaml
 ```
 
@@ -314,7 +314,7 @@ On your computer:
 
 <!-- test: chart-install on workstation -->
 ```
-helm install ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.14 \
+helm install ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.19 \
   --namespace ugreen-csi --set storage.address=192.0.2.10
 ```
 
@@ -368,7 +368,7 @@ and add `--values my-values.yaml` to `helm install`, or run this if the chart is
 
 <!-- test: chart-leave-out on workstation -->
 ```
-helm upgrade ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.14 \
+helm upgrade ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.19 \
   --namespace ugreen-csi --set storage.address=192.0.2.10 --values my-values.yaml
 ```
 
