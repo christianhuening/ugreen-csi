@@ -66,7 +66,7 @@ source code or documentation, **inferred** = our conclusion.
 | Exports keep running when the agent container stops | VM |
 | Kubernetes calls `NodePublishVolume` again and again for mounted volumes if the driver asks for it, with the current connection data | VM (v1.37.3) |
 | The attacher re-attaches a volume by itself when `ListVolumes` says it is not attached; it compares every minute | VM (v4.13.1) |
-| A running PostgreSQL pod recovers by itself after its disk has died and a new attachment exists | VM, with a stand-in for this driver (17 runs in several variants) |
+| A running PostgreSQL pod recovers by itself after its disk has died and a new attachment exists | VM, with this driver under Kubernetes 1.37.3 (`nix/tests/kubernetes-*.nix`), and before with a stand-in (17 runs in several variants) |
 
 **Nothing has run on a UGREEN NAS or a Raspberry Pi yet.** The section "Order of work" puts the two tests that
 could sink this design before any driver code.
@@ -382,8 +382,8 @@ already given up. Otherwise a check of a file system could be broken off in the 
 ## After a NAS restart
 
 1. While the NAS is away, reads and writes wait, however long it takes. The database's liveness probe can wait with
-   them. After about six minutes Kubernetes then decides to restart the container, which happens once the disk answers
-   or fails.
+   them. After six to seven minutes Kubernetes then decides to restart the container, which happens once the disk
+   answers or fails.
 2. The agent starts, sees a new boot ID, and turns all `attaching`, `attached` and `detaching` volumes into
    `detached`. That is safe because no connection survives a reboot of the kernel.
 3. It applies the firewall table and opens the port with only the empty subsystem. The nodes reconnect, are
@@ -396,15 +396,19 @@ already given up. Otherwise a check of a file system could be broken off in the 
 6. When Kubernetes restarts the stopped container, it starts with the living mount, and PostgreSQL runs its
    own recovery.
 
-No person and no extra permission in the cluster is needed. **This chain was tested** with the real Kubernetes 1.37.3,
-the real sidecars and PostgreSQL 18 in a virtual machine, with a stand-in for this driver
-(`spikes/recovery-chain/RESULT.md`): the database came back in the same pod with every row it had confirmed, and never
-saw an empty directory.
+No person and no extra permission in the cluster is needed. **This chain is tested** in virtual machines with this
+driver, the real Kubernetes 1.37.3, the real sidecars and PostgreSQL 18 (`nix/tests/kubernetes-restart-*.nix`): the
+database comes back in the same pod with every row it has confirmed, and never sees an empty directory. An earlier
+experiment with a stand-in for the driver measured every step (`docs/recovery-chain.md`).
 
 **It normally takes one to three minutes** from the moment the NAS is back, and about eight in the worst case. Three
 waits follow one another: up to 1 minute until the attacher compares, up to 2 minutes until Kubernetes repeats the
 publish call (every error doubles its pause), and up to 5 minutes until it restarts the container (every crash doubles
-that pause too).
+that pause too). In the tests with this driver, the database answered 19 to 103 seconds after the NAS. Two cases took
+longer. When the first answer to `Attach` got lost, it was 345 seconds in the only run with Kubernetes' normal pause
+before the restart of a container. When the node plugin was killed two or three times during the repair, it was 62 to
+397 seconds, with this pause limited to 20 seconds. The tests of both cases have this limit, so they do not measure how
+long an owner would wait. Nearly all of the time was these waits.
 
 If a volume stays dead, deleting the pod by hand is **not** a reliable way out: the new pod usually arrives before
 Kubernetes has detached the volume, and gets the old attachment data. What helps is to scale the workload to zero, wait
@@ -426,13 +430,14 @@ Two rules for `ListVolumes`:
 - After every new generation, whatever the reason, a volume is still reported as not attached until the agent
   has answered `Attach` for it three times. The count is kept in the volume's record. The attacher otherwise
   never asks again if the first answer gets lost, and the volume would stay dead. Repeated calls return the
-  same data and do no harm.
+  same data and do no harm. **This covers two lost answers.** If the third one gets lost as well, the volume stays
+  dead until somebody scales the workload to zero or runs `ugreen-csi agent detach`, as described above.
 
 ## Other failures
 
 | What happens | What the driver does |
 |---|---|
-| Network cut, NAS keeps running | The node reconnects and carries on. Nothing was lost. After more than about six minutes Kubernetes may restart the database, because its liveness probe waited too long |
+| Network cut, NAS keeps running | The node reconnects and carries on. Nothing was lost. After more than six to seven minutes Kubernetes may restart the database, because its liveness probe waited too long |
 | Agent stops, crashes or is updated | Volumes keep working. At start the agent compares its records with the kernel, by fixed rules: a complete export that matches is adopted. An `attached` volume with a missing or incomplete export is fenced and becomes `detached`, and Kubernetes attaches it afresh. `attaching` and `detaching` go forward through the fence. An export with this agent's instance ID but without a record is fenced and removed. If it finds exports of this driver with another instance ID, it changes nothing and refuses to start. It never clears or rebuilds an export under an old name |
 | A node dies | Kubernetes does not move its volumes by itself. After you have confirmed that the node is off, set the `out-of-service` taint. Force-deleting the pod works too, about 6 minutes later. Detaching then cuts the node off, even if it is still running |
 | A cut-off node comes back | Its old name is refused, its queued writes fail, and it drops the disk |
@@ -637,3 +642,6 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
     ends with exit code 4. Two agents could otherwise cut off each other's nodes.
 16. The agent keeps at most 64 connections to its API. A new one takes the place of the oldest that has not shown a
     certificate yet. Without the limit, every pod could have stopped the agent's work with silent connections.
+17. The recovery chain is tested with the real driver, and the times measured with it are given. The code of the first
+    experiment is gone, its results are in `docs/recovery-chain.md`.
+18. The rule of three answers has a limit, which is now named: three lost answers in a row need a person.

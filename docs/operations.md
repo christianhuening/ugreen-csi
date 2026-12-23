@@ -161,6 +161,7 @@ The [PostgreSQL example](installation.md#8-a-postgresql-database) uses this one:
 livenessProbe:
   exec:
     command: [sh, -c, 'cat "$PGDATA/PG_VERSION"']
+  timeoutSeconds: 10
   periodSeconds: 10
   failureThreshold: 3
 ```
@@ -227,7 +228,7 @@ minute.
 ### When the network was cut
 
 If only the network between NAS and nodes was away, the nodes reconnect by themselves, and nothing was lost.
-After more than about six minutes, Kubernetes may restart the database, because its liveness probe waited too
+After more than six to seven minutes, Kubernetes may restart the database, because its liveness probe waited too
 long.
 
 ## When a node is dead

@@ -1,6 +1,9 @@
 # Does a running pod recover by itself after its disk died?
 
-Date: 2026-12-22. Throwaway experiment for step 2 of the design's "Order of work".
+Date: 2026-12-22. Throwaway experiment for step 2 of the design's "Order of work", made before the driver existed. The
+design's text has been corrected since then. The code is gone, because `nix/tests/kubernetes-*.nix` now test the same
+chain with the real driver. The names of scenarios and files below belong to that code. The commit that added it is
+found with `git log -- spikes/recovery-chain`.
 
 **Yes. The chain works, and the design's structure can stay.** In every run PostgreSQL came back in the same pod, with
 every row it had confirmed, and never started with an empty directory. Six statements in the design's text are wrong
@@ -86,7 +89,7 @@ safe.
    was stuck, deleting the pod helped in one of three runs.
    *Why two counts:* in the other four deletions the stand-in's `NodeUnstageVolume` failed once, because the dead disk
    vanished while the call was looking at it. That can delay the detach, so this bug may have decided some of the 8. It
-   is still in the stand-in, so that the code here is the code of the last runs. The real `NodeUnstageVolume` must
+   was never corrected in the stand-in, so all numbers here are from runs with it. The real `NodeUnstageVolume` must
    treat a disk that vanishes at any moment of the call as gone, not as an error.
    *What helped:* scale the StatefulSet to zero, wait until the `VolumeAttachment` is gone, scale back (tried once,
    29 s). `ugreen-csi agent detach` should help too, since `ListVolumes` then reports "not attached" (not tried).
@@ -119,8 +122,9 @@ safe.
 Smaller observations:
 
 - The rule of three survives two lost answers. A third one would leave the volume dead, as in the counter-check (not
-  tried). For a first attachment the margin is smaller: the attacher sometimes sends the call twice within 20 ms, and
-  both count.
+  tried). For a first attachment the attacher sometimes sends the call twice within 20 ms, and both count. That does no
+  harm: until an answer has arrived, the `VolumeAttachment` is not marked as attached, and the attacher asks again
+  whatever `ListVolumes` says (read in the source of v4.13.1).
 - The rule about never leaving the pod's directory without a mount is as important as the design says. The image's
   start script takes an I/O error on `PG_VERSION` for "no database yet" and goes on to create one. Only the dead disk
   stops it. In an empty directory it would have succeeded.
@@ -163,9 +167,3 @@ Not tried here:
 
 The design's test list names all of these except `fsGroup`, a network cut that is long enough to make the probe hang,
 and the older generation that still looks alive.
-
-## Running it
-
-`./run SCENARIO [directory]` builds the test and runs it as the calling user, who needs access to `/dev/kvm`. One run
-takes 10 to 20 minutes and 3 GB of memory. The virtual machine needs no internet access. `dead-disk` takes one minute.
-The timeline is at the end of `test.log`; all container and kubelet logs are in `logs.tar.gz`.

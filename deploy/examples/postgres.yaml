@@ -1,0 +1,149 @@
+# One PostgreSQL database on a volume of the NAS. Unofficial. Not affiliated with UGREEN.
+#
+# 1. Install ugreen-csi first: deploy/compose/compose.yaml on the NAS, then the Helm chart.
+# 2. Fill in the password below, in the Secret. Without one, the database does not start.
+# 3. Choose the size of the volume, in the PersistentVolumeClaim. It can grow later but never shrink.
+# 4. Apply this file to a namespace of its own:
+#
+#      kubectl create namespace postgres
+#      kubectl --namespace postgres apply --filename postgres.yaml
+#
+# Programs in the cluster then reach the database at postgres.postgres.svc:5432 (service.namespace.svc), as the user
+# postgres.
+#
+# After a restart of the NAS, the database comes back by itself, normally within one to three minutes. Everything that
+# it has confirmed is still there. Until then, programs get errors or wait. Do not delete the pod meanwhile: that does
+# not make it faster.
+#
+# If the NAS crashes while the database is being created, before its pod is ready for the first time, the database may
+# never start, or refuse every client. Nothing is stored in it yet, so create it again:
+#
+#      kubectl --namespace postgres delete --filename postgres.yaml
+#      kubectl --namespace postgres apply --filename postgres.yaml
+#
+# It gets a new volume. The old one stays on the NAS until you delete it there with `ugreen-csi agent delete`.
+#
+# This is no backup. Dump the database regularly to a device other than this NAS, for example with pg_dumpall.
+
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres
+stringData:
+  # PostgreSQL uses it when it creates the database. To change it later, use ALTER ROLE in the database as well.
+  password: ""
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres
+spec:
+  storageClassName: ugreen-csi
+  # Only one pod at a time can use the volume. Keep it like this: two database servers on one volume destroy the data.
+  accessModes: [ReadWriteOncePod]
+  resources:
+    requests:
+      # The NAS reserves all of it at once. To make the volume larger, change this number and apply the file again. The
+      # database goes on meanwhile.
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  # Never more. To stop the database for a while, for example before work on the NAS, scale it to 0.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      # The user postgres of this image. The driver gives the volume to this group.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      # Time to end cleanly. A database that is killed is not damaged, but needs longer to start.
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: postgres
+          # Stay with 18. A newer main version cannot read the files of an older one. Its manual describes the upgrade.
+          image: docker.io/library/postgres:18-trixie
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres
+                  key: password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          # Each of the three probes may take 10 seconds. The default is one second, and a busy Raspberry Pi can need
+          # longer than that just to start the program. Kubernetes would then restart a healthy database.
+          #
+          # The first start, and the first one after a crash, can take long. This allows one hour before Kubernetes
+          # tries it again.
+          startupProbe:
+            exec:
+              # With --host, because the image also starts a server without a network while it creates the database.
+              # And with sync, because the image does not wait until its last change to pg_hba.conf is on the disk. If
+              # the NAS crashed within the next half minute, the change would be lost, and the database would refuse
+              # every client from then on.
+              command:
+                - sh
+                - -c
+                - pg_isready --quiet --host=127.0.0.1 --username=postgres && sync "$PGDATA/pg_hba.conf"
+            timeoutSeconds: 10
+            periodSeconds: 5
+            failureThreshold: 720
+          readinessProbe:
+            exec:
+              command: [pg_isready, --quiet, --host=127.0.0.1, --username=postgres]
+            timeoutSeconds: 10
+            periodSeconds: 5
+            failureThreshold: 3
+          # Needed after a restart of the NAS. The volume then gets a new connection, and only a restarted container
+          # uses it. A database without work does not notice that its disk is gone, and pg_isready does not either. So
+          # this probe reads a file of the database. While the NAS is away, the probe waits, and nothing is restarted
+          # for six to seven minutes. After that, Kubernetes restarts the container as soon as the NAS answers again.
+          livenessProbe:
+            exec:
+              command: [sh, -c, 'cat "$PGDATA/PG_VERSION"']
+            timeoutSeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          volumeMounts:
+            # The image keeps the database in a directory below it, with the main version in its name.
+            - name: data
+              mountPath: /var/lib/postgresql
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres
