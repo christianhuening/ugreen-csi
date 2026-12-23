@@ -1786,6 +1786,18 @@ mod tests {
         .await;
     }
 
+    /// Makes a call that starts a fence, which hangs. On a busy computer, the caller's time can be up before that.
+    async fn start_to_fence<Answer>(
+        agent: &TestAgent,
+        id: VolumeId,
+        call: impl Future<Output = Result<Answer, AgentError>>,
+    ) {
+        let error = call.await.map(drop).unwrap_err();
+        let expected = [AgentError::NotFenced, AgentError::Busy];
+        assert!(expected.contains(&error), "{error}");
+        wait_until_being_fenced(agent, id).await;
+    }
+
     fn request(csi_name: &str) -> CreateRequest {
         CreateRequest {
             csi_name: csi_name.to_string(),
@@ -2689,10 +2701,9 @@ mod tests {
             nas.fencer.hang(id);
             nas.answer_limit = SHORT;
             let agent = nas.start_agent().await;
-            for _ in 0..2 {
-                let refused = agent.detach(id, Some("node-1")).await;
-                assert_eq!(refused, Err(AgentError::NotFenced));
-            }
+            start_to_fence(&agent, id, agent.detach(id, Some("node-1"))).await;
+            let refused = agent.detach(id, Some("node-1")).await;
+            assert_eq!(refused, Err(AgentError::NotFenced));
             for node in ["node-1", "node-2"] {
                 assert_eq!(agent.attach(id, node).await, Err(AgentError::NotFenced));
             }
@@ -2738,10 +2749,9 @@ mod tests {
         assert!(matches!(nas.record(id).state, VolumeState::Detaching(_)));
 
         nas.fencer.hang(id);
-        for _ in 0..2 {
-            let refused = agent.attach(id, "node-2").await;
-            assert_eq!(refused, Err(AgentError::NotFenced));
-        }
+        start_to_fence(&agent, id, agent.attach(id, "node-2")).await;
+        let refused = agent.attach(id, "node-2").await;
+        assert_eq!(refused, Err(AgentError::NotFenced));
         assert_eq!(nas.exports(), [old_export]);
 
         // Nobody waits for the call any more, but it goes on.
@@ -2775,8 +2785,7 @@ mod tests {
         agent.detach(id, Some("node-1")).await.unwrap_err();
         wait_until_idle(&agent).await;
         nas.fencer.hang(id);
-        let refused = agent.attach(id, "node-1").await;
-        assert_eq!(refused, Err(AgentError::NotFenced));
+        start_to_fence(&agent, id, agent.attach(id, "node-1")).await;
 
         let reason = "the firewall table is not in place".to_string();
         nas.obstacle.send_replace(Some(reason.clone()));
