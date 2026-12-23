@@ -123,12 +123,16 @@ the program accepts every `ugreen-csi` command that they show.
 
 The code blocks in [installation.md](installation.md) have a comment above them, which GitHub does not show:
 
-- `test: <name> on <nas|node|workstation|cluster>` for a block that works as it is printed. A test in virtual
-  machines is meant to run these blocks one after the other, exactly as they are, with only the address, the
-  names of the nodes and the version replaced.
+- `test: <name> on <nas|node|workstation>` for a block that works as it is printed. Two tests in virtual machines
+  run these blocks in the order of the guide, exactly as they are, with only the names of the nodes replaced:
+  `installation-guide` the whole way from the first to the last command, and `installation-guide-other-ways` the
+  rest. They look for the `words in backticks` that the guide says after "You should see". On the owner's
+  computer, the blocks find only the programs that the guide names at its beginning, and `cat`, `diff`, `grep`,
+  `rm` and `sed`.
 - `not tested: <reason>` for the others.
 
-Keep these comments when you change the guide, and add one for every new block.
+Keep these comments when you change the guide, and add one for every new block. The tests fail until one of them
+runs the new block too: `nix/vm/guide.py` has the parts that both share.
 
 If you add or change a message that a user can see, change [the list of messages](operations.md#messages) too.
 

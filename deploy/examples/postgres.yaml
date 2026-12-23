@@ -1,12 +1,13 @@
 # One PostgreSQL database on a volume of the NAS. Unofficial. Not affiliated with UGREEN.
 #
 # 1. Install ugreen-csi first: deploy/compose/compose.yaml on the NAS, then the Helm chart.
-# 2. Fill in the password below, in the Secret. Without one, the database does not start.
+# 2. Copy this file to my-postgres.yaml and fill in the password there, in the Secret. Without one, the database does
+#    not start.
 # 3. Choose the size of the volume, in the PersistentVolumeClaim. It can grow later but never shrink.
-# 4. Apply the file with your password to a namespace of its own. In the installation guide it is my-postgres.yaml:
+# 4. Apply my-postgres.yaml to a namespace of its own:
 #
 #      kubectl create namespace postgres
-#      kubectl --namespace postgres apply --filename postgres.yaml
+#      kubectl --namespace postgres apply --filename my-postgres.yaml
 #
 # Programs in the cluster then reach the database at postgres.postgres.svc:5432 (service.namespace.svc), as the user
 # postgres.
@@ -15,12 +16,12 @@
 # it has confirmed is still there. Until then, programs get errors or wait. Do not delete the pod meanwhile: that does
 # not make it faster.
 #
-# If the NAS crashes while the database is being created, before its pod is ready for the first time, the database may
-# never start, or refuse every client. Nothing is stored in it yet, so create it again, also with your password in the
-# file:
+# If the NAS restarts while the database is being created, before its pod is ready for the first time, the database may
+# never start, or refuse every login over the network with "no pg_hba.conf entry". Nothing is stored in it yet, so
+# create it again, with the file that has your password:
 #
-#      kubectl --namespace postgres delete --filename postgres.yaml
-#      kubectl --namespace postgres apply --filename postgres.yaml
+#      kubectl --namespace postgres delete --filename my-postgres.yaml
+#      kubectl --namespace postgres apply --filename my-postgres.yaml
 #
 # It gets a new volume. The old one stays on the NAS until you delete it there with `ugreen-csi agent delete`.
 #

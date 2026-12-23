@@ -23,7 +23,10 @@ The commands run in one of three places:
 
 - **on the NAS**, over SSH, with an account that may use `sudo`,
 - **on every node**, also over SSH,
-- **on your computer**, from which you use `kubectl` and `helm`.
+- **on your computer**, which needs the programs `kubectl`, `helm`, `ssh`, `scp`, `curl` and `openssl`.
+
+Stay in the same directory in each place, because later commands use the files of earlier ones. On the NAS that has
+to be the one in which you are after the login: `scp` looks for the files there.
 
 In the examples, the NAS has the address 192.0.2.10 and the account `admin`, and the nodes have 192.0.2.11 and
 192.0.2.12. Use your own values. Everything else works as it is printed.
@@ -204,7 +207,7 @@ You can [add nodes later](operations.md#change-the-settings-of-the-agent).
 
 Download the Compose file to the NAS:
 
-<!-- not tested: a download, and the test machines have no internet access -->
+<!-- test: compose-download on nas -->
 ```
 curl --fail --remote-name https://raw.githubusercontent.com/christianhuening/ugreen-csi/main/deploy/compose/compose.yaml
 ```
@@ -266,7 +269,9 @@ There are no volumes.
 A test version calls itself `0.1.0` here, without its number.
 
 - `FAILED`: the text behind it says what to do.
-- `cannot reach the agent`: it does not run. `sudo docker logs --tail 50 ugreen-csi-agent` says why.
+- `cannot reach the agent`: right after its start, the agent is still checking the NAS. Try again for half a
+  minute. If the message stays, the agent does not run, and `sudo docker logs --tail 50 ugreen-csi-agent` says
+  why.
 
 **If the UGOS firewall is on**, it may need a rule that lets your nodes reach the TCP ports 4420 and 7420.
 Whether it does is one of the things that nobody has tried on a NAS.
@@ -358,7 +363,7 @@ node:
 
 and add `--values my-values.yaml` to `helm install`, or run this if the chart is installed already:
 
-<!-- not tested: only for clusters with such a node -->
+<!-- test: chart-leave-out on workstation -->
 ```
 helm upgrade ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.12 \
   --namespace ugreen-csi --set storage.address=192.0.2.10 --values my-values.yaml
@@ -482,7 +487,7 @@ You should see `Volume … is deleted.`
 [deploy/examples/postgres.yaml](https://github.com/christianhuening/ugreen-csi/blob/main/deploy/examples/postgres.yaml)
 is a complete example: one PostgreSQL 18 on a volume of the NAS. Download it on your computer:
 
-<!-- not tested: a download, and the test machines have no internet access -->
+<!-- test: postgres-download on workstation -->
 ```
 curl --fail --remote-name https://raw.githubusercontent.com/christianhuening/ugreen-csi/main/deploy/examples/postgres.yaml
 ```
@@ -496,7 +501,8 @@ sed "s|password: \"\"|password: \"$(openssl rand -hex 24)\"|" postgres.yaml > my
 grep 'password: "' my-postgres.yaml
 ```
 
-You should see your password. Keep this file as safe as the password itself.
+You should see your password, 48 digits and letters. If you see `password: ""`, the program `openssl` is missing
+on your computer. Install it and repeat this step. Keep the file as safe as the password itself.
 
 The volume has 10 GiB, which the NAS reserves at once. If you want another size, change `storage: 10Gi` in
 `my-postgres.yaml`. A volume can grow later but never shrink. If you want to move an existing database into it,
@@ -511,6 +517,10 @@ kubectl --namespace postgres exec postgres-0 -- psql --username postgres --comma
 ```
 
 You should see `PostgreSQL 18` and the full version.
+
+If the NAS restarts before the database was ready for the first time, the database may never start, or it
+refuses every login over the network with `no pg_hba.conf entry`. Nothing is stored in it yet, so [start again
+with an empty database](#start-again-with-an-empty-database).
 
 Programs in the cluster reach it at the address `postgres.postgres.svc`, port 5432, as the user `postgres` with
 your password. Programs outside of the cluster do not reach it. If they have to, give the Service in the file
@@ -613,8 +623,10 @@ grep -v '^CREATE ROLE postgres;$' old-postgres.sql |
 ```
 
 You should see nothing, or the warning `setting an MD5-encrypted password` with two more lines for each user in
-[the list from before](#look-at-the-old-database). An error stops it at once. Then solve what the error says,
-[start again](#start-again-with-an-empty-database) with an empty database, and repeat this step.
+[the list from before](#look-at-the-old-database).
+
+**After an `ERROR`, nothing more is copied,** but the command often does not end by itself. Press Ctrl+C. Solve what
+the error says, [start again](#start-again-with-an-empty-database) with an empty database, and repeat this step.
 
 The `grep` leaves out one line, because the new database has its user `postgres` already.
 
@@ -627,7 +639,7 @@ only for the first start. If the old administrator had another name, that user n
 Only for users in [the list from before](#look-at-the-old-database). Do this for each of them, here for the user
 `shop`, on your computer:
 
-<!-- not tested: only for a database with passwords from PostgreSQL 13 or older -->
+<!-- test: move-old-passwords on workstation -->
 ```
 kubectl --namespace postgres exec --stdin --tty postgres-0 -- \
   psql --username postgres --command '\password shop'
@@ -691,7 +703,7 @@ Then
 **The way back** is easy as long as nothing important has been written to the new database. On the NAS, with
 your word in place of `unless-stopped`:
 
-<!-- not tested: only for the way back -->
+<!-- test: move-back on nas -->
 ```
 sudo docker update --restart=unless-stopped old-postgres
 sudo docker start old-postgres
@@ -707,7 +719,10 @@ Delete the old container and its data only when all of this is true:
 
 ### Start again with an empty database
 
-<!-- not tested: only needed after a rehearsal or an error -->
+**This takes everything out of the new database,** also databases that you moved into it earlier, and what your
+programs have written there since. On your computer:
+
+<!-- test: move-again on workstation -->
 ```
 kubectl --namespace postgres delete statefulset/postgres persistentvolumeclaim/postgres
 kubectl --namespace postgres apply --filename my-postgres.yaml
@@ -719,26 +734,55 @@ there](operations.md#delete-a-volume-for-good), unless you have set `storageClas
 
 ### Move only one of several databases
 
-`pg_dump` copies a single database, without its user. So create the user in the new database first. This example
-is for the database `shop` with the user `shop`:
+`pg_dump` copies a single database, without its user. This example is for the database `shop` with the user
+`shop`. On the NAS:
 
-<!-- not tested: another way for the steps above -->
+<!-- test: move-one-dump on nas -->
 ```
+umask 077
 sudo docker exec old-postgres pg_dump --username postgres --create shop > shop.sql
 grep --count 'PostgreSQL database dump complete' shop.sql
 ```
 
-You should see `1`. Copy `shop.sql` to your computer, and there:
+You should see `1`. Then create the user in the new database, on your computer:
 
-<!-- not tested: another way for the steps above -->
+<!-- test: move-one-user on workstation -->
 ```
 kubectl --namespace postgres exec postgres-0 -- \
   psql --username postgres --command "CREATE ROLE shop LOGIN PASSWORD 'choose-a-password'"
+```
+
+You should see `CREATE ROLE`. The error `role "shop" already exists` does no harm if the user is there from an
+earlier move. It keeps the password that it has.
+
+Then copy the database, also on your computer:
+
+<!-- test: move-one-restore on workstation -->
+```
+umask 077
+scp admin@192.0.2.10:shop.sql .
 kubectl --namespace postgres exec --stdin postgres-0 -- \
   psql --username postgres --quiet --set ON_ERROR_STOP=on --output /dev/null < shop.sql
 ```
 
-You should see only `CREATE ROLE`.
+You should see nothing but the progress of the download. **After any other message, the copy is not complete.** Press
+Ctrl+C if the command does not end by itself. Do **not** start again with an empty database if other databases have
+moved already, because they would be gone too. Instead:
+
+- `database "shop" already exists`: this attempt has changed nothing. There is a `shop` from an earlier move or a
+  rehearsal. **If your programs use it already, leave it alone.** If not, remove it and repeat the copy.
+- Every other message, also about a broken connection: the new `shop` is not complete. Solve what the message says.
+  For example, `role "…" does not exist` names another user with rights in this database, so create that user too.
+  Then remove the incomplete `shop` and repeat the copy.
+
+This removes the database `shop` from the new PostgreSQL, and nothing else. On your computer:
+
+<!-- test: move-one-again on workstation -->
+```
+kubectl --namespace postgres exec postgres-0 -- psql --username postgres --command 'DROP DATABASE shop'
+```
+
+You should see `DROP DATABASE`.
 
 ## 10. Uninstall
 
