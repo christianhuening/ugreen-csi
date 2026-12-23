@@ -84,7 +84,11 @@ def install_chart() -> None:
     node1.wait_for_unit("k3s.service", timeout=START)
     for node in cluster_nodes():
         node1.wait_until_succeeds(f"kubectl get node {node.name}", timeout=START)
-    kubectl("wait --for=condition=Ready node --all --timeout=300s", timeout=START)
+    # On a slow computer, k3s takes minutes to load the images, and can end and begin again meanwhile.
+    kubectl(
+        "wait --for=condition=Ready node --all --timeout=600s",
+        timeout=timedelta(minutes=11),
+    )
     kubectl(f"create namespace {NAMESPACE}")
     apply(nas.succeed(f"cat {DIRECTORY}/kubernetes-secret.yaml"), NAMESPACE)
     node1.succeed(
@@ -115,9 +119,17 @@ def agent(command: str) -> str:
     return nas.succeed(f"docker exec ugreen-csi-agent ugreen-csi agent {command} 2>&1")
 
 
-def refused_by_agent(command: str) -> str:
-    """One of the owner's commands, which the agent has to refuse, and returns the message."""
-    return nas.fail(f"docker exec ugreen-csi-agent ugreen-csi agent {command} 2>&1")
+def guide_command(beginning: str, end: str, values: dict[str, str]) -> str:
+    """The command of docs/operations.md that begins and ends like this, with values instead of its examples."""
+    guide = node1.succeed("cat /etc/ugreen-csi/operations.md")
+    blocks = [block.strip() for block in guide.split("```")[1::2]]
+    [command] = {
+        block for block in blocks if block.startswith(beginning) and block.endswith(end)
+    }
+    for example, value in values.items():
+        t.assertIn(example, command)
+        command = command.replace(example, value)
+    return command
 
 
 def volume_of(claim: str, namespace: str = "default") -> str:

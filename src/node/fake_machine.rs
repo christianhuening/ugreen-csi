@@ -89,6 +89,7 @@ pub struct State {
     pub lost_write: Option<&'static str>,
     /// The process of the last `sync` that has not finished.
     pub unfinished_sync: Option<WriteBack>,
+    pub request_timeout_is_short: bool,
     pub disk_bytes: u64,
     pub file_system_bytes: u64,
     pub check_result: Option<CheckResult>,
@@ -117,6 +118,7 @@ impl Default for State {
             hangs_at: None,
             lost_write: None,
             unfinished_sync: None,
+            request_timeout_is_short: false,
             disk_bytes: GIBIBYTE,
             file_system_bytes: GIBIBYTE,
             check_result: None,
@@ -361,6 +363,16 @@ impl Machine for FakeMachine {
             disk: disk.clone(),
             handle: File::open("/dev/null")?,
         })
+    }
+
+    async fn restore_request_timeout(&self, export: &ExportName) -> io::Result<()> {
+        if self.state().request_timeout_is_short {
+            let generation = export.generation;
+            self.perform_in_time(format!("restore-request-timeout {generation}"))
+                .await?;
+            self.state().request_timeout_is_short = false;
+        }
+        Ok(())
     }
 
     async fn disk_use(&self, disk: &Disk) -> Result<DiskUse, HelperError> {

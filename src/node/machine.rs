@@ -30,6 +30,7 @@ mod limit {
     pub const SYNC: Duration = Duration::from_secs(45);
     pub const UNMOUNT: Duration = Duration::from_secs(45);
     pub const DISK_USE: Duration = Duration::from_secs(10);
+    pub const RESTORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     pub const DELETE_CONNECTION: Duration = Duration::from_secs(60);
     pub const FIND_DISK: Duration = Duration::from_secs(30);
@@ -67,6 +68,11 @@ pub trait Machine: Send + Sync + 'static {
         export: &ExportName,
     ) -> impl Future<Output = Result<Disk, FindDiskError>> + Send;
     fn tune(&self, disk: &Disk) -> impl Future<Output = io::Result<TunedDisk>> + Send;
+    /// Changes nothing if the time limit is right, which it normally is.
+    fn restore_request_timeout(
+        &self,
+        export: &ExportName,
+    ) -> impl Future<Output = io::Result<()>> + Send;
     fn disk_use(&self, disk: &Disk) -> impl Future<Output = Result<DiskUse, HelperError>> + Send;
     fn rescan(&self, connection: &Connection) -> io::Result<()>;
 
@@ -166,6 +172,12 @@ impl Machine for ThisNode {
 
     async fn tune(&self, disk: &Disk) -> io::Result<TunedDisk> {
         self.nvme.tune(disk).await
+    }
+
+    async fn restore_request_timeout(&self, export: &ExportName) -> io::Result<()> {
+        self.nvme
+            .restore_request_timeout(export, limit::RESTORE_REQUEST_TIMEOUT)
+            .await
     }
 
     async fn disk_use(&self, disk: &Disk) -> Result<DiskUse, HelperError> {

@@ -189,7 +189,11 @@ async fn ensure_staged(
     let mount = machine.top_mount(&call.staging)?;
     let found = machine.staged_disk(call.volume(), mount.as_ref())?;
     match check::decide(&found, call.generation()) {
-        StageAction::Keep => mount.ok_or_else(|| VolumeError::NotMounted(call.staging.clone())),
+        StageAction::Keep => {
+            let export = &call.attachment.export;
+            machine.restore_request_timeout(export).await?;
+            mount.ok_or_else(|| VolumeError::NotMounted(call.staging.clone()))
+        }
         StageAction::RejectLateCall => Err(VolumeError::LateCall(call.generation())),
         StageAction::WaitForNewAttachment => Err(match found {
             StagedDisk::Mounted { alive: true, .. } => {
@@ -380,6 +384,7 @@ async fn write_back(
     volume: VolumeId,
     path: &Path,
 ) -> Result<(), VolumeError> {
+    restore_request_timeouts(machine, volume).await?;
     let living_mount = || -> io::Result<Option<(MountEntry, Option<Generation>)>> {
         let mount = machine.top_mount(path)?;
         Ok(match machine.staged_disk(volume, mount.as_ref())? {
@@ -447,6 +452,18 @@ fn is_connection_down(
 
 /// When a disk disappears, work on it fails a moment before the kernel stops showing it.
 const TIME_TO_DISAPPEAR: Duration = Duration::from_secs(1);
+
+/// Before the volume is written back, which can take long. If this fails, the attempt to write back says better why.
+async fn restore_request_timeouts(machine: &impl Machine, volume: VolumeId) -> io::Result<()> {
+    for connection in machine.connections_of(volume)? {
+        if connection.state.is_alive()
+            && let Err(error) = machine.restore_request_timeout(&connection.export).await
+        {
+            tracing::warn!(%volume, "{error}");
+        }
+    }
+    Ok(())
+}
 
 async fn disk_use(machine: &impl Machine, disk: &Disk) -> Result<DiskUse, HelperError> {
     let answer = machine.disk_use(disk).await;
@@ -595,6 +612,40 @@ mod tests {
         stage(&machine, &stage_call(1)).await.unwrap();
         publish(&machine, &publish_call(1, POD)).await.unwrap();
         assert_eq!(machine.done(), [""; 0]);
+    }
+
+    /// Somebody has interrupted `node abandon`, and the volume stays in use.
+    #[tokio::test]
+    async fn requests_get_their_time_back_when_the_connection_stays() {
+        const RESTORED: &str = "restore-request-timeout 1";
+        let shortened = |pods, fails_at| {
+            let machine = FakeMachine::with_volume(1, pods);
+            machine.state().request_timeout_is_short = true;
+            machine.state().fails_at = fails_at;
+            machine
+        };
+        let machine = shortened(&[], None);
+        stage(&machine, &stage_call(1)).await.unwrap();
+        assert_eq!(machine.done(), [RESTORED]);
+
+        let machine = shortened(&[POD], Some(RESTORED));
+        publish(&machine, &publish_call(1, POD)).await.unwrap_err();
+        machine.state().fails_at = None;
+        publish(&machine, &publish_call(1, POD)).await.unwrap();
+        publish(&machine, &publish_call(1, POD)).await.unwrap();
+        assert_eq!(machine.done(), [RESTORED; 2]);
+
+        // Writing back can take long as well.
+        let machine = shortened(&[], Some("sync"));
+        unstage_volume(&machine).await.unwrap_err();
+        assert_eq!(machine.done(), [RESTORED, "sync /kubelet/staging"]);
+        let machine = shortened(&[POD], Some("sync"));
+        unpublish_volume(&machine).await.unwrap_err();
+        assert_eq!(machine.done(), [RESTORED, "sync /kubelet/staging"]);
+        // Without the time limit, the volume can still leave the node.
+        let machine = shortened(&[], Some(RESTORED));
+        unstage_volume(&machine).await.unwrap();
+        assert_eq!(machine.done().last().unwrap(), "forget");
     }
 
     #[tokio::test]

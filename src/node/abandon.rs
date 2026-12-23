@@ -68,7 +68,11 @@ pub async fn run(
 
     // First the connections: without them, requests fail instead of waiting, so nothing below can hang.
     for connection in &found.connections {
-        host.delete_and_wait(connection, DELETE_LIMIT).await?;
+        println!(
+            "Deleting the connection {}. This can take a minute or two.",
+            connection.controller
+        );
+        host.abandon_and_wait(connection, DELETE_LIMIT).await?;
         println!("Deleted the connection {}.", connection.controller);
     }
     let disks: Vec<DeviceNumber> = found.mounts.iter().map(|mount| mount.device).collect();

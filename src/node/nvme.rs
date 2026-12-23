@@ -30,6 +30,8 @@ use crate::names::{ExportName, HostIdentity, VolumeId};
 /// again. Its default of 30 seconds is shorter than a NAS disk can stall, and then several copies of one write
 /// are under way at once.
 const REQUEST_TIMEOUT_MILLISECONDS: &str = "600000";
+/// The same for requests that somebody gives up.
+const ABANDONED_REQUEST_TIMEOUT_MILLISECONDS: &str = "5000";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -528,29 +530,53 @@ impl NvmeHost {
     }
 
     fn apply_settings(&self, disk: &Disk) -> io::Result<()> {
-        // With multipath, requests run out of time on the hidden path devices, and the disk itself has no such
-        // setting. Without it, there are no paths.
-        let mut timed_devices = self.block_devices_of(disk.export.volume)?;
-        timed_devices.retain(|device| device.hidden && device.export == disk.export);
-        let mut timed_names: Vec<&str> = timed_devices
-            .iter()
-            .map(|device| device.name.as_str())
-            .collect();
-        if timed_names.is_empty() {
-            timed_names.push(&disk.name);
-        }
-        for name in timed_names {
-            change_setting(
-                &self.block_directory(name).join("queue/io_timeout"),
-                REQUEST_TIMEOUT_MILLISECONDS,
-            )?;
-        }
+        self.change_request_timeout(&disk.export, REQUEST_TIMEOUT_MILLISECONDS)?;
         change_setting(
             &self
                 .block_directory(&disk.name)
                 .join("queue/discard_max_bytes"),
             "0",
         )
+    }
+
+    /// Gives the requests of a connection that stays in use their full time again. `node abandon` shortens it, and can
+    /// be interrupted before the connection is gone.
+    ///
+    /// Some kernels wait for all running requests before they change it. So this can fail after `wait`, although the
+    /// kernel still changes it later.
+    pub async fn restore_request_timeout(
+        &self,
+        export: &ExportName,
+        wait: Duration,
+    ) -> io::Result<()> {
+        let host = self.clone();
+        let export = *export;
+        let restore = on_blocking_thread(move || {
+            host.change_request_timeout(&export, REQUEST_TIMEOUT_MILLISECONDS)
+        });
+        tokio::time::timeout(wait, restore)
+            .await
+            .map_err(io::Error::from)
+            .flatten()
+            .map_err(while_doing(format!(
+                "cannot set the time limit for requests to {export}"
+            )))
+    }
+
+    /// Applies to requests that begin after this.
+    fn change_request_timeout(&self, export: &ExportName, milliseconds: &str) -> io::Result<()> {
+        let mut timed_devices = self.block_devices_of(export.volume)?;
+        timed_devices.retain(|device| device.export == *export);
+        // With multipath, requests run out of time on the hidden path devices, and the disk itself has no such
+        // setting. Without it, there are no paths.
+        if timed_devices.iter().any(|device| device.hidden) {
+            timed_devices.retain(|device| device.hidden);
+        }
+        for device in timed_devices {
+            let directory = self.block_directory(&device.name);
+            change_setting(&directory.join("queue/io_timeout"), milliseconds)?;
+        }
+        Ok(())
     }
 
     /// The size of a disk as this node knows it.
@@ -593,6 +619,58 @@ impl NvmeHost {
             tokio::time::sleep(POLL_INTERVAL).await;
         }
         Ok(())
+    }
+
+    /// Like [`Self::delete_and_wait`], for a connection on which requests may still wait for the NAS.
+    ///
+    /// The kernel drops such requests when it notices that the NAS is away. But it does not notice that any more once
+    /// it deletes the connection, and then every request has to run out of time first. So they are ended before that.
+    pub async fn abandon_and_wait(
+        &self,
+        connection: &Connection,
+        wait: Duration,
+    ) -> Result<(), DeleteError> {
+        let deadline = Instant::now() + wait;
+        let end_requests = self.end_requests(connection);
+        // This fails if the disk is just going, if the kernel already tries to come back, or if the NAS is away. In
+        // all of these cases no request is under way any more.
+        if let Ok(Err(error)) = tokio::time::timeout_at(deadline, end_requests).await {
+            tracing::debug!("the connection was not reset: {error}");
+        }
+        self.delete_and_wait(connection, deadline.duration_since(Instant::now()))
+            .await
+    }
+
+    /// Ends all requests under way by resetting the connection. While the NAS is away, this fails after about a minute.
+    ///
+    /// If the NAS answers but its disk hangs, the kernel sends the requests again after the reset. Only then does this
+    /// shorten their time limit, and a second reset makes them start again with it. Not earlier: somebody may interrupt
+    /// this while the NAS is away, and then the connection stays in use.
+    async fn end_requests(&self, connection: &Connection) -> io::Result<()> {
+        // Fails unless the connection works again afterwards.
+        self.reset(connection).await?;
+        let change = {
+            let host = self.clone();
+            let export = connection.export;
+            on_blocking_thread(move || {
+                host.change_request_timeout(&export, ABANDONED_REQUEST_TIMEOUT_MILLISECONDS)
+            })
+        };
+        let mut change = tokio::spawn(change);
+        // Before this change, some kernels wait for all running requests. Then only the reset lets it go on.
+        let changed = tokio::time::timeout(Duration::from_secs(1), &mut change).await;
+        self.reset(connection).await?;
+        match changed {
+            Ok(changed) => changed,
+            Err(_) => change.await,
+        }
+        .map_err(io::Error::from)?
+    }
+
+    async fn reset(&self, connection: &Connection) -> io::Result<()> {
+        let host = self.clone();
+        let connection = connection.clone();
+        on_blocking_thread(move || host.write_to_controller(&connection, "reset_controller")).await
     }
 
     /// Asks the kernel to look at the size of the connection's disk again. The new size arrives some time later.
@@ -716,8 +794,12 @@ fn read_attribute_at(directory: impl AsFd, file: &Path) -> io::Result<Option<Str
     }
 }
 
-/// Writes a setting in `/sys` and reads it back, because the kernel corrects some values without an error.
+/// Writes a setting in `/sys`, unless it is right already, because the write can wait for running requests. Reads it
+/// back, because the kernel corrects some values without an error.
 fn change_setting(file: &Path, value: &str) -> io::Result<()> {
+    if read_attribute(file)?.as_deref() == Some(value) {
+        return Ok(());
+    }
     File::options()
         .write(true)
         .truncate(true)
@@ -1191,6 +1273,74 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), written)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoning_ends_the_requests_before_it_deletes_the_connection() {
+        let tree = RecordedTree::new(MULTIPATH);
+        let [reset_file, delete_file] = ["reset_controller", "delete_controller"]
+            .map(|attribute| format!("{FIRST_CONTROLLER}/{attribute}"));
+        // The connection of the other volume.
+        let untouched = [&reset_file, &delete_file].map(|file| file.replace("nvme1", "nvme2"));
+        for file in [&reset_file, &delete_file].into_iter().chain(&untouched) {
+            tree.write(file, "");
+        }
+        let connection = &tree.host().connections_of(FIRST_VOLUME).unwrap()[0];
+        let error = tree
+            .host()
+            .abandon_and_wait(connection, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DeleteError::StillThere { .. }), "{error}");
+        assert_eq!(tree.read("block/nvme1c1n1/queue/io_timeout").trim(), "5000");
+        assert_eq!(tree.read("block/nvme2c2n1/queue/io_timeout"), "30000\n");
+        assert_eq!(
+            (tree.read(&reset_file), tree.read(&delete_file)),
+            ("1".into(), "1".into())
+        );
+        assert_eq!(untouched.map(|file| tree.read(&file)), ["", ""]);
+    }
+
+    /// The reset fails while the NAS is away. If somebody interrupts the command then, the connection stays in use.
+    #[tokio::test]
+    async fn abandoning_leaves_the_time_limit_alone_while_the_nas_is_away() {
+        let tree = RecordedTree::new(MULTIPATH);
+        fs::create_dir(
+            tree.directory
+                .path()
+                .join(FIRST_CONTROLLER)
+                .join("reset_controller"),
+        )
+        .unwrap();
+        let delete_file = format!("{FIRST_CONTROLLER}/delete_controller");
+        tree.write(&delete_file, "");
+        let connection = &tree.host().connections_of(FIRST_VOLUME).unwrap()[0];
+        tree.host()
+            .abandon_and_wait(connection, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert_eq!(tree.read("block/nvme1c1n1/queue/io_timeout"), "30000\n");
+        assert_eq!(tree.read(&delete_file), "1");
+    }
+
+    #[tokio::test]
+    async fn requests_get_their_time_back_only_if_it_was_changed() {
+        let tree = RecordedTree::new(MULTIPATH);
+        let changed = "block/nvme1c1n1/queue/io_timeout";
+        let restore = || async {
+            tree.host()
+                .restore_request_timeout(&export(FIRST_VOLUME, 3), Duration::from_secs(20))
+                .await
+                .unwrap();
+        };
+        tree.write(changed, "5000\n");
+        restore().await;
+        assert_eq!(tree.read(changed), "600000");
+        assert_eq!(tree.read("block/nvme2c2n1/queue/io_timeout"), "30000\n");
+        // The kernel ends every value with a line break. If it is still there, nothing was written.
+        tree.write(changed, "600000\n");
+        restore().await;
+        assert_eq!(tree.read(changed), "600000\n");
     }
 
     #[test]

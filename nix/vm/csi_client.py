@@ -36,7 +36,11 @@ def csi_answer(method: str, status: int, output: str) -> dict:
         raise CsiError("DeadlineExceeded", output.strip())
     if found is None:
         raise Exception(f"{method}: {output}")
-    raise CsiError(found[1], found[2].strip())
+    code, message = found[1], found[2].strip()
+    if (code, message) == ("Canceled", "Timeout expired"):
+        # The driver knows the time limit too, and here it has noticed the end before the client did.
+        code = "DeadlineExceeded"
+    raise CsiError(code, message)
 
 
 def call_csi(

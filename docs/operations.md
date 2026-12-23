@@ -16,11 +16,11 @@ Unofficial project. Not affiliated with UGREEN.
 - [The NAS volume is full](#the-nas-volume-is-full)
 - [You have a message](#messages) and want to know what to do
 
-**Nothing here has run on a real NAS yet.** Restarts, crashes, and creating, moving, growing and detaching
-volumes are tested in virtual machines. The other procedures follow from how the driver and Kubernetes work.
-Where it matters, the text says that nobody has tried them. In the examples, the NAS has the address 192.0.2.10,
-a volume has the ID `c49f7492-b056-5a64-bf87-0008eb674168`, and the driver is in the namespace `ugreen-csi`. Use
-your own values.
+**Nothing here has run on a real NAS yet.** Restarts, crashes, dead nodes, `node abandon`, and creating, moving,
+growing and detaching volumes are tested in virtual machines. The other procedures follow from how the driver and
+Kubernetes work. Where it matters, the text says that nobody has tried them. In the examples, the NAS has the
+address 192.0.2.10, a volume has the ID `c49f7492-b056-5a64-bf87-0008eb674168`, and the driver is in the namespace
+`ugreen-csi`. Use your own values.
 
 ## Everyday commands
 
@@ -50,8 +50,9 @@ when volumes were attached, detached and deleted:
 sudo docker logs --tail 50 ugreen-csi-agent
 ```
 
-You can stop, restart and update the agent's container at any time. Volumes in use keep working, because the
-kernel of the NAS serves them. Meanwhile no volume can be created, attached, detached or changed.
+You can stop, restart and update the agent's container at any time, except while a volume is [not
+fenced](#not-fenced). Volumes in use keep working, because the kernel of the NAS serves them. Meanwhile no volume
+can be created, attached, detached or changed.
 
 ### In the cluster
 
@@ -276,7 +277,8 @@ writes.
    kubectl taint nodes node-2 node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
    ```
 
-   Its pods with volumes now start on other nodes.
+   Its pods with volumes now start on other nodes, in our virtual machines after less than a minute. Pods that
+   belong to no StatefulSet or Deployment are gone, so create them again.
 4. When the node runs again, take the mark away:
 
    ```
@@ -321,7 +323,14 @@ way to that disk. As long as this can still arrive, no other node gets the volum
 **What to do:** look at the disks in UGOS. When the disk answers again, the agent goes on by itself. If it never
 does, restart the NAS. That ends everything that was on its way.
 
-While this lasts, the agent's container probably cannot be stopped or restarted either.
+**Do not stop, restart or update the agent's container while this lasts.** It cannot end before the disk
+answers. `docker restart` then waits, and so do other Docker commands for this container, such as `docker exec`
+and `docker logs`. The volumes in use go on, but until the agent runs again, Kubernetes cannot create, attach or
+detach any volume, and `agent volumes` does not work.
+
+If it has happened already, or if the agent has crashed (Docker says `cannot exec in a stopped container`, and
+`docker ps` still shows it as running), the way out is the same: when the disk answers again, the agent is back
+by itself. In our virtual machines that took a few seconds. If the disk never answers, restart the NAS.
 
 ### LOCKED: the NAS could not write to its disks
 
@@ -479,9 +488,28 @@ you have typed it, nothing changes. Afterwards you should see `Done. What had no
 can repeat the command, also after it was interrupted. A pod that was waiting to end goes by itself now. Delete the
 other pods that the command has named, or wait until Kubernetes gives them the volume again.
 
-**If the container cannot be used,** for example because it hangs in `Terminating` itself while the NAS is away,
-restart the node, or switch it off and on if it does not shut down. That has the same effect: what had not
-reached the NAS is lost.
+### When the command cannot start
+
+`failed to exec in container` or `cannot exec in a stopped …` means: the node plugin has ended while it was
+waiting for the NAS, for example because it has crashed or was updated. Its last process hangs in the kernel of
+the node. Until the NAS answers, Kubernetes can neither start the plugin again nor remove its pod.
+
+**If the NAS comes back, you do not have to do anything.** The process then ends by itself, and Kubernetes
+starts the plugin again.
+
+Otherwise delete the pod of the node plugin by force. **This does not give anything up:** what is not written
+stays in the memory of the node. A restart of the node would lose it, and you do not need one.
+
+```
+kubectl --namespace ugreen-csi delete pod ugreen-csi-node-abcde --force
+```
+
+Within seconds Kubernetes starts a new pod beside the old one. Look up its name, and run `node abandon` in it.
+What is left of the old pod goes away when you have given up all volumes for which it waits. In our virtual
+machines this worked without a restart of the node, after a crash of the plugin and after its pod was deleted.
+
+Do not delete the pod by force as long as `kubectl exec` works. The plugin may just be checking a file system,
+and that should not be broken off in the middle.
 
 ## Volumes that nobody uses any more
 
@@ -517,8 +545,9 @@ what holds for each volume.
 
 ### Use the volumes in a new cluster
 
-The volumes and their data are on the NAS, so a new cluster can use them. Nobody has tested these steps as a
-whole. One agent serves only one cluster: **the old one has to be off, or its chart has to be uninstalled.**
+The volumes and their data are on the NAS, so a new cluster can use them. We have tested steps 2, 4 and 5 in virtual
+machines, after the chart was uninstalled and installed again. One agent serves only one cluster: **the old one has
+to be off, or its chart has to be uninstalled.**
 
 1. Give the new nodes access: [change `allowed_clients`](#change-the-settings-of-the-agent).
 2. Follow [the installation guide](installation.md#5-give-the-cluster-its-access) from step 5. The file
@@ -866,7 +895,8 @@ The same checks run when the agent starts. In its log the lines begin with `chec
 |---|---|---|
 | No such container: ugreen-csi-agent, or container … is not running | This comes from Docker: the agent's container does not run | [Start it](installation.md#start-it) |
 | Container … is restarting, wait until the container is running | This comes from Docker too: the agent starts and ends again and again | `sudo docker logs --tail 50 ugreen-csi-agent` says why. See [When the agent does not start](#when-the-agent-does-not-start) |
-| cannot reach the agent at …: … | The agent does not run, or you have not run the command in its container | `sudo docker logs --tail 50 ugreen-csi-agent` says why it does not run |
+| cannot exec in a stopped container, or a Docker command for the agent's container never ends | The agent has ended, but a disk of the NAS does not answer | See [Not fenced](#not-fenced) |
+| cannot reach the agent at …: … | Right after the start, the agent is still checking the NAS. Otherwise it does not run, or you have not run the command in its container | Try again for half a minute. If the message stays, `sudo docker logs --tail 50 ugreen-csi-agent` says why the agent does not run |
 | the agent has not answered in time. It may still be working on it | A disk of the NAS probably does not answer | `agent status` shows what is going on |
 | error: … For more information, try '--help' | The command is not written correctly | The line names the part that is wrong |
 | … is not a valid ID | You have given another name, for example the one of the PersistentVolume, which begins with `pvc-` | Take the ID from the column `VOLUME` of `agent volumes` |
@@ -988,6 +1018,7 @@ The plugin looks again regularly. When it finds everything, it says `this node c
 
 | Message | Cause | What to do |
 |---|---|---|
+| failed to exec in container, or cannot exec in a stopped … | The node plugin has ended while it was waiting for the NAS | See [When the command cannot start](#when-the-command-cannot-start) |
 | The volume … is not on this node. There is nothing to give up | The wrong node, or it is done already | Look for the node with `kubectl get volumeattachments` |
 | this is not the ID of the volume, so nothing was changed | You have typed something else | Repeat the command |
 | the node has connected or mounted the volume again while this command waited for the answer, so nothing was changed | The volume has come back meanwhile | Run it again only if you still need it |
@@ -1060,8 +1091,8 @@ same for a program that the driver uses.
 
 You should never see these. If one stays, please [report
 it](https://github.com/christianhuening/ugreen-csi/issues) with the lines before it. You can restart the agent's
-container and the controller's pod at any time. Restart a pod of the node plugin only while the NAS answers.
-Otherwise it can [hang](#node-abandon-give-up-what-is-not-written).
+container and the controller's pod at any time, unless a volume is [not fenced](#not-fenced). Restart a pod of
+the node plugin only while the NAS answers. Otherwise it can [hang](#when-the-command-cannot-start).
 
 - **The driver has crashed or lost track:** `the agent has crashed`,
   `the agent does not get any calls any more`, `the operation has crashed`, `the work was broken off`,

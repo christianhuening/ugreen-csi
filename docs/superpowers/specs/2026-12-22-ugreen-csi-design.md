@@ -192,7 +192,9 @@ shrinks: a request for a smaller size changes nothing and succeeds, and the answ
 
 On the node: ask the kernel to rescan, **wait until the disk really has the new size**, run `resize2fs`, and
 check the result. If the size does not arrive, the call returns "unavailable" and never success, because
-Kubernetes would not ask again. Every new mount also grows a file system that is smaller than its disk.
+Kubernetes would not ask again. The same holds if the volume is not mounted, for example after `node abandon` under a
+running pod: kubelet takes the `NOT_FOUND` of the CSI specification for a growth that is impossible. Every new mount
+also grows a file system that is smaller than its disk.
 
 ### Volumes that Kubernetes has forgotten
 
@@ -263,7 +265,7 @@ path mounted, is that disk alive, and which generation does it have compared wit
 
 | Found at the staging path | Action |
 |---|---|
-| Living disk, same generation | Leave it alone. No new connection, no file system check |
+| Living disk, same generation | Leave it alone. No new connection, no file system check. Only an I/O timeout that an interrupted `node abandon` has left is set right again |
 | Any disk with a **newer** generation than the call | A late call. Change nothing, return an error |
 | Nothing mounted | Connect and mount as described below. The call can still carry an old generation, whose export is gone. Connecting then fails quickly with "unavailable" |
 | Nothing mounted, but the disk of exactly this generation is still connected, and something else on the node has it mounted, for example a monitoring pod | Use this connection and mount the disk again, without a check |
@@ -401,6 +403,20 @@ For the cases that somebody has to force, there is a documented command, `ugreen
 If it is interrupted, the next run completes the work. For that it reads the plugin's records, so it needs the same
 state directory as the plugin.
 
+Before it deletes a connection, the command resets it. The kernel lets a write that is under way wait ten minutes for the
+NAS, and deleting a connection that still counts as healthy would wait as long: right after the NAS has gone, or while a
+disk of the NAS hangs. With the reset it takes about a minute at most. If the NAS answers, the kernel sends the write
+again after the reset. Only then does the command shorten the disk's I/O timeout to 5 seconds, and resets once more.
+
+Somebody can interrupt the command, and then the connection stays in use and needs its 600 seconds. While the NAS is
+away, the command therefore leaves the timeout alone. If it is interrupted later, the next stage, publish or unstage
+call sets the timeout right again.
+
+The command runs in the plugin's container. If the plugin has ended while its write-back hangs in the kernel, this
+container can neither start again nor be entered. `hostPID` does not change that. The way out needs no restart of the
+node: the pod is deleted by force, which gives nothing up, and the command runs in the new pod that the DaemonSet starts
+beside the old one. The remains of the old pod go away with the last volume for which they wait.
+
 ### On the node: the end of the plugin
 
 When Kubernetes stops the plugin, work that has begun runs to its end first, also for calls that kubelet has
@@ -469,6 +485,7 @@ Two rules for `ListVolumes`:
 | Network cut, NAS keeps running | The node reconnects and carries on. Nothing was lost. After more than six to seven minutes Kubernetes may restart the database, because its liveness probe waited too long |
 | A pod is deleted while the NAS is away or cannot be reached | The pod and its volume stay on the node until everything has arrived, the disk is gone, or a person runs `node abandon`. `kubectl drain` waits as well. Kubernetes makes no event for this; the reason is in the plugin's log. A restart of the kubelet or of the plugin changes nothing about it |
 | Agent stops, crashes or is updated | Volumes keep working. At start the agent compares its records with the kernel, by fixed rules: a complete export that matches is adopted. An `attached` volume with a missing or incomplete export is fenced and becomes `detached`, and Kubernetes attaches it afresh. `attaching` and `detaching` go forward through the fence. An export with this agent's instance ID but without a record is fenced and removed. If it finds exports of this driver with another instance ID, it changes nothing and refuses to start. It never clears or rebuilds an export under an old name |
+| A disk of the NAS hangs during a detach, and the agent stops or crashes | Its container cannot end before the disk answers. Volumes in use keep working. When the disk answers, Docker starts the agent again by itself, otherwise the NAS has to be restarted. `pid: host` would not change that |
 | A node dies | Kubernetes does not move its volumes by itself. After you have confirmed that the node is off, set the `out-of-service` taint. Force-deleting the pod works too, about 6 minutes later. Detaching then cuts the node off, even if it is still running |
 | A cut-off node comes back | Its old name is refused, its queued writes fail, and it drops the disk |
 | A container on the node restarts | It gets the current mount |
@@ -692,3 +709,9 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
     that nobody can end (2026-12-23).
 23. `node abandon` changes nothing if the connection works again when the person answers (2026-12-23).
 24. What the check of the file system has repaired before a mount is a warning in the log (2026-12-23).
+25. When the node plugin has ended while its write-back hangs, `node abandon` runs in a new pod after a forced deletion
+    of the old one. Tested in virtual machines (2026-12-23).
+26. A growth of a volume that is not mounted is answered with "unavailable", so that Kubernetes asks again
+    (2026-12-23).
+27. `node abandon` resets a connection before it deletes it. Without that it hung for ten minutes in a VM test. If it
+    is interrupted, the connection keeps its I/O timeout of 600 seconds or gets it back (2026-12-23).

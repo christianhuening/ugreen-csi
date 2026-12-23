@@ -146,8 +146,9 @@ impl<ThisMachine: Machine> Node for NodeService<ThisMachine> {
         };
         let machine = self.machine.clone();
         self.change(log, call.volume, async move {
-            let size =
-                volume::expand(&*machine, call.volume, &call.path, call.required_bytes).await?;
+            let size = volume::expand(&*machine, call.volume, &call.path, call.required_bytes)
+                .await
+                .map_err(growth_error)?;
             Ok(NodeExpandVolumeResponse {
                 capacity_bytes: capacity(size, &call.range)?,
             })
@@ -326,12 +327,23 @@ impl ExpandCall {
     }
 }
 
+/// The code for a failed `NodeExpandVolume`, after which the kubelet has to ask again.
+///
+/// After `NOT_FOUND`, it takes the growth for impossible, although `node abandon` may just have taken the volume away
+/// from a running pod. The next `NodePublishVolume` brings it back.
+fn growth_error(error: VolumeError) -> Status {
+    if matches!(error, VolumeError::NotMounted(_)) {
+        return Status::unavailable(error.to_string());
+    }
+    error.into()
+}
+
 /// The codes that tell Kubernetes what to do next.
 ///
 /// After `UNAVAILABLE`, it assumes that something may be mounted, asks again and cleans up later. After most other
 /// codes, it can forget a mount that is still there. So this is the code for every failure, except where nothing
 /// has been changed and asking again does not help. `NodeExpandVolume` never answers `FAILED_PRECONDITION`,
-/// because Kubernetes would not ask again.
+/// because Kubernetes would not ask again. For the same reason, `growth_error` changes its `NOT_FOUND`.
 impl From<VolumeError> for Status {
     fn from(error: VolumeError) -> Self {
         let message = error.to_string();
@@ -840,6 +852,12 @@ mod tests {
         let answer = expand(new_size).await.unwrap().into_inner();
         assert_eq!(answer.capacity_bytes, new_size);
         assert_eq!(expand(-1).await.unwrap_err().code(), Code::InvalidArgument);
+
+        // Somebody has given the volume up with `node abandon`, and a pod still runs.
+        let service = service_on(FakeMachine::default());
+        let request = Request::new(expand_request(new_size));
+        let status = service.node_expand_volume(request).await.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable, "{status}");
     }
 
     #[tokio::test]
@@ -849,7 +867,6 @@ mod tests {
         for (volume_id, path, code) in [
             ("", POD, Code::InvalidArgument),
             (volume.as_str(), "", Code::InvalidArgument),
-            (volume.as_str(), OTHER_POD, Code::NotFound),
             // csi-sanity asks with these three.
             (volume.as_str(), "some/path", Code::NotFound),
             ("fake-vol-id", "some/path", Code::NotFound),
@@ -873,12 +890,16 @@ mod tests {
             assert_eq!(status.unwrap_err().code(), code, "{volume_id} {path}");
         }
 
-        let request = NodeGetVolumeStatsRequest {
-            volume_id: volume,
-            volume_path: POD.to_string(),
-            ..NodeGetVolumeStatsRequest::default()
+        let statistics = |path: &str| {
+            service.node_get_volume_stats(Request::new(NodeGetVolumeStatsRequest {
+                volume_id: volume.clone(),
+                volume_path: path.to_string(),
+                ..NodeGetVolumeStatsRequest::default()
+            }))
         };
-        let answer = service.node_get_volume_stats(Request::new(request)).await;
+        let status = statistics(OTHER_POD).await.unwrap_err();
+        assert_eq!(status.code(), Code::NotFound, "{status}");
+        let answer = statistics(POD).await;
         let usage = answer.unwrap().into_inner().usage;
         let units: Vec<Unit> = usage.iter().map(VolumeUsage::unit).collect();
         assert_eq!(units, [Unit::Bytes, Unit::Inodes]);

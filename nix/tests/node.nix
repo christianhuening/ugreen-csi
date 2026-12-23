@@ -113,6 +113,19 @@ in
         t.assertIn("nothing was changed", client.succeed("cat /tmp/late"))
 
 
+    # Where the only volume of the node has its time limit for requests, in milliseconds.
+    REQUEST_TIMEOUT = "/sys/block/nvme*c*n*/queue/io_timeout"
+
+
+    def shorten_request_timeout() -> None:
+        """What an interrupted `node abandon` can leave behind in the worst case."""
+        client.succeed(f"echo 5000 > {REQUEST_TIMEOUT}")
+
+
+    def request_timeout() -> str:
+        return client.succeed(f"cat {REQUEST_TIMEOUT}").strip()
+
+
     set_up("192.0.2.10")
     target_tool("open-port")
     client.succeed(f"mkdir -p '{KUBELET}' /data/plugin")
@@ -286,11 +299,13 @@ in
         # the NAS, also the list of free blocks. Reading the file is not enough.
         client.succeed(f"echo is safe > '{THREE}/file'; sync --file-system '{THREE}'")
         nas.block()
+        shorten_request_timeout()
         within_5_seconds(client, f"echo will be lost > '{THREE}/file'")
         for leave in [lambda: volume.unpublish(THREE), volume.unstage]:
             t.assertIn("node abandon", expect_error("Unavailable", leave))
+            t.assertEqual(request_timeout(), "600000")
         client.fail(f"echo wrong | {abandon}")
-        t.assertEqual(connections(), [export.nqn])
+        t.assertEqual((connections(), request_timeout()), ([export.nqn], "600000"))
         output = client.succeed(abandon_confirmed)
         print(output)
         t.assertIn("IS LOST", output)
@@ -307,13 +322,32 @@ in
         volume.unstage()
         volume.publish(export, THREE)
 
-    with subtest("an interrupted attempt to give a volume up is completed by the next one"):
-        # While the node has not noticed yet that the NAS is away, deleting the connection takes about a minute.
+
+    def interrupt_abandon(unit: str) -> None:
+        """Cuts the NAS off, starts `node abandon` and kills it in the middle."""
+        # While the node has not noticed yet that the NAS is away, the reset of the connection takes about a minute.
         nas.block()
-        client.succeed(f"systemd-run --unit first-attempt {abandon_confirmed}")
-        wait_until_disk_is_gone()
-        client.succeed("systemctl kill --signal KILL first-attempt")
+        client.succeed(f"systemd-run --unit {unit} {abandon_confirmed}")
+        client.wait_until_succeeds("grep resetting /sys/class/nvme/*/state", timeout=timedelta(seconds=5))
+        client.succeed(f"systemctl kill --signal KILL {unit}")
         t.assertEqual((layers(volume.staging), connections()), (1, [export.nqn]))
+
+
+    with subtest("a volume that is in use again after an interrupted attempt has its normal settings"):
+        interrupt_abandon("interrupted-attempt")
+        nas.unblock()
+        client.wait_until_succeeds("grep live /sys/class/nvme/*/state", timeout=timedelta(seconds=90))
+        # Already before Kubernetes calls again: the kernel sends what was waiting at once.
+        t.assertEqual(request_timeout(), "600000")
+        for call in [lambda: volume.stage(export), lambda: volume.publish(export, THREE)]:
+            shorten_request_timeout()
+            call()
+            t.assertEqual(request_timeout(), "600000")
+        t.assertEqual((layers(volume.staging), layers(THREE), connections()), (1, 1, [export.nqn]))
+        client.succeed(f"echo once more >> '{THREE}/file'; sync --file-system '{THREE}'")
+
+    with subtest("an interrupted attempt to give a volume up is completed by the next one"):
+        interrupt_abandon("first-attempt")
         client.succeed(abandon_confirmed)
         t.assertEqual((layers(volume.staging), layers(THREE), connections()), (0, 1, []))
         nas.unblock()

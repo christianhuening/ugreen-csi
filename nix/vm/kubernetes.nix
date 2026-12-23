@@ -137,6 +137,9 @@ let
   };
 in
 {
+  # For tests that need more images.
+  inherit pull;
+
   # In addition to `server`, for postgres.py: the example with its image, and a client.
   postgres =
     { pkgs, ... }:
@@ -151,6 +154,9 @@ in
   # Also in addition, for tests that do not measure how long a recovery takes: a container that ended several times
   # starts again after 20 seconds instead of up to five minutes.
   shortBackOff.services.k3s.extraKubeletConfig.crashLoopBackOff.maxContainerRestartPeriod = "20s";
+
+  # Also in addition to `server`, for `guide_command` in kubernetes.py: the guide for owners.
+  guide.environment.etc."ugreen-csi/operations.md".source = ../../docs/operations.md;
 
   nas =
     { config, pkgs, ... }:
