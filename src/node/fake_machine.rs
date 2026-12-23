@@ -176,6 +176,13 @@ impl FakeMachine {
     pub fn with_volume(generation: u64, pods: &[&str]) -> Self {
         let machine = Self::default();
         let generation = Generation(generation);
+        let staged = StagedVolume {
+            generation,
+            device: disk_of(generation).device,
+            staging: PathBuf::from(STAGING),
+            write_error: None,
+        };
+        machine.records.store(VOLUME, &staged).unwrap();
         {
             let mut state = machine.state();
             state.connections.push((generation, ControllerState::Live));
@@ -261,6 +268,15 @@ impl Machine for FakeMachine {
         }))
     }
 
+    fn disks_at(&self, path: &Path) -> io::Result<Vec<DeviceNumber>> {
+        let state = self.state();
+        let layers = state.mounts.iter();
+        Ok(layers
+            .filter(|(mount_point, _)| mount_point == path)
+            .map(|(_, generation)| disk_of(*generation).device)
+            .collect())
+    }
+
     fn mounted_elsewhere(
         &self,
         _volume: VolumeId,
@@ -280,6 +296,10 @@ impl Machine for FakeMachine {
             generation: Some(generation).filter(|generation| *generation != UNKNOWN),
             alive: self.state().is_alive(generation),
         })
+    }
+
+    fn staging_path(&self, volume: VolumeId) -> Option<PathBuf> {
+        Some(self.records.staged_volume(volume)?.staging)
     }
 
     fn connections_of(&self, _volume: VolumeId) -> io::Result<Vec<Connection>> {

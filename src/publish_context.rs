@@ -85,8 +85,10 @@ impl PublishContext {
         must_match(GENERATION, generation, export.generation)?;
         must_match(VOLUME_UUID, volume, export.volume)?;
 
+        // The kernel gets this name in a list of options, so nothing else may come in with it.
         let host_nqn: String = parse(entries, HOST_NQN)?;
-        if host_nqn.is_empty() {
+        let host = HostIdentity::with_id(parse(entries, HOST_ID)?);
+        if host_nqn != host.nqn {
             return Err(PublishContextError::Invalid {
                 key: HOST_NQN,
                 value: host_nqn,
@@ -96,10 +98,7 @@ impl PublishContext {
             export,
             address: parse(entries, ADDRESS)?,
             port: parse(entries, PORT)?,
-            host: HostIdentity {
-                nqn: host_nqn,
-                id: parse(entries, HOST_ID)?,
-            },
+            host,
         })
     }
 
@@ -286,6 +285,27 @@ mod tests {
                 value: "70000".to_string()
             })
         );
+    }
+
+    /// The kernel reads the name from a list of options that are separated by commas, and the last one of a kind counts.
+    #[test]
+    fn host_name_cannot_bring_options_of_its_own() {
+        let host_nqn = example().host.nqn;
+        for value in [
+            format!("{host_nqn},traddr=203.0.113.5,trsvcid=4421"),
+            format!("{host_nqn}\n"),
+            host_identity(INSTANCE, "node-2").nqn,
+        ] {
+            let mut entries = example().to_map();
+            entries.insert("hostNqn".to_string(), value.clone());
+            assert_eq!(
+                PublishContext::from_map(&entries),
+                Err(PublishContextError::Invalid {
+                    key: "hostNqn",
+                    value
+                })
+            );
+        }
     }
 
     /// The node decides by generation and volume, so both must be those of the disk that it connects.

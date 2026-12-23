@@ -371,12 +371,11 @@ impl NvmeHost {
     pub async fn find_disk(
         &self,
         export: &ExportName,
-        volume: VolumeId,
         wait: Duration,
     ) -> Result<Disk, FindDiskError> {
         let deadline = Instant::now() + wait;
         loop {
-            let problem = match self.only_disk_of(export, volume)? {
+            let problem = match self.only_disk_of(export)? {
                 Some(disk) => match self.open_in_background(&disk).await {
                     Ok(_) => return Ok(disk),
                     // The kernel shows a new disk in `/sys` a moment before it can be opened.
@@ -385,7 +384,7 @@ impl NvmeHost {
                 },
                 None => FindDiskError::NotFound {
                     export: *export,
-                    volume,
+                    volume: export.volume,
                 },
             };
             if Instant::now() >= deadline {
@@ -395,12 +394,8 @@ impl NvmeHost {
         }
     }
 
-    fn only_disk_of(
-        &self,
-        export: &ExportName,
-        volume: VolumeId,
-    ) -> Result<Option<Disk>, FindDiskError> {
-        let mut disks = self.disks_of(volume)?;
+    fn only_disk_of(&self, export: &ExportName) -> Result<Option<Disk>, FindDiskError> {
+        let mut disks = self.disks_of(export.volume)?;
         disks.retain(|disk| disk.export == *export);
         if disks.len() > 1 {
             return Err(FindDiskError::Several {
@@ -905,10 +900,7 @@ mod tests {
             (NO_MULTIPATH, "nvme0n1", device(0)),
         ] {
             let tree = RecordedTree::new(recording);
-            let disk = tree
-                .host()
-                .only_disk_of(&export(FIRST_VOLUME, 3), FIRST_VOLUME)
-                .unwrap();
+            let disk = tree.host().only_disk_of(&export(FIRST_VOLUME, 3)).unwrap();
             assert_eq!(
                 disk,
                 Some(Disk {
@@ -923,17 +915,12 @@ mod tests {
     #[tokio::test]
     async fn disk_is_not_found_with_another_generation_or_uuid() {
         let tree = RecordedTree::new(MULTIPATH);
-        for (export, volume) in [
-            (export(FIRST_VOLUME, 4), FIRST_VOLUME),
-            (export(FIRST_VOLUME, 3), SECOND_VOLUME),
-        ] {
-            let error = tree
-                .host()
-                .find_disk(&export, volume, Duration::from_millis(1))
-                .await
-                .unwrap_err();
-            assert!(matches!(error, FindDiskError::NotFound { .. }), "{error}");
-        }
+        let error = tree
+            .host()
+            .find_disk(&export(FIRST_VOLUME, 4), Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, FindDiskError::NotFound { .. }), "{error}");
 
         tree.write(
             "devices/virtual/nvme-subsystem/nvme-subsys1/nvme1n1/wwid",
@@ -941,7 +928,7 @@ mod tests {
         );
         let error = tree
             .host()
-            .find_disk(&export(FIRST_VOLUME, 3), FIRST_VOLUME, Duration::ZERO)
+            .find_disk(&export(FIRST_VOLUME, 3), Duration::ZERO)
             .await
             .unwrap_err();
         assert!(matches!(error, FindDiskError::NotFound { .. }), "{error}");
@@ -961,7 +948,7 @@ mod tests {
         );
         let error = tree
             .host()
-            .find_disk(&export(FIRST_VOLUME, 3), FIRST_VOLUME, Duration::ZERO)
+            .find_disk(&export(FIRST_VOLUME, 3), Duration::ZERO)
             .await
             .unwrap_err();
         assert!(matches!(error, FindDiskError::Several { .. }), "{error}");
@@ -973,11 +960,7 @@ mod tests {
         let tree = RecordedTree::new(&MULTIPATH.replace("nvme1n1", "nvme999n1"));
         let error = tree
             .host()
-            .find_disk(
-                &export(FIRST_VOLUME, 3),
-                FIRST_VOLUME,
-                Duration::from_millis(1),
-            )
+            .find_disk(&export(FIRST_VOLUME, 3), Duration::from_millis(1))
             .await
             .unwrap_err();
         assert!(
@@ -1199,7 +1182,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, DeleteError::StillThere { .. }), "{error}");
-        assert_eq!(tree.read(&delete_file), "1");
+        // On a busy machine, the time can be up before the write has begun. It goes on all the same.
+        let written = async {
+            while tree.read(&delete_file) != "1" {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), written)
+            .await
+            .unwrap();
     }
 
     #[test]

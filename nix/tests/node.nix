@@ -97,6 +97,22 @@ in
         return client.succeed(f"cat '{path}'").strip()
 
 
+    def begin_to_abandon() -> None:
+        """Runs `node abandon` until it asks for the volume's ID."""
+        client.succeed(
+            "rm --force /tmp/answer && mkfifo /tmp/answer",
+            f"(sleep infinity > /tmp/answer & {abandon} < /tmp/answer || echo exit code $?) > /tmp/late 2>&1 &",
+        )
+        client.wait_until_succeeds("grep 'type the volume' /tmp/late", timeout=SOON)
+
+
+    def confirm_too_late() -> None:
+        """Types the ID, but the command changes nothing any more."""
+        client.succeed(f"echo {volume.volume_id} > /tmp/answer")
+        client.wait_until_succeeds("grep 'exit code 1' /tmp/late", timeout=SOON)
+        t.assertIn("nothing was changed", client.succeed("cat /tmp/late"))
+
+
     set_up("192.0.2.10")
     target_tool("open-port")
     client.succeed(f"mkdir -p '{KUBELET}' /data/plugin")
@@ -255,10 +271,13 @@ in
         client.fail(f"touch '{THREE}/new'")
         volume.publish(export, THREE)
         t.assertIn("has stopped after an error", expect_error("Unavailable", volume.publish, export, FOUR))
-        volume.unpublish(THREE)
-        t.assertIn("has stopped after an error", expect_error("Unavailable", volume.unstage))
+        for leave in [lambda: volume.unpublish(THREE), volume.unstage]:
+            t.assertIn("has stopped after an error", expect_error("Unavailable", leave))
+        t.assertEqual((layers(volume.staging), layers(THREE)), (1, 1))
         client.succeed(abandon_confirmed)
-        t.assertEqual((layers(volume.staging), connections()), (0, []))
+        t.assertEqual((layers(volume.staging), layers(THREE), connections()), (0, 1, []))
+        volume.unpublish(THREE)
+        volume.unstage()
         volume.publish(export, THREE)
         client.succeed(f"grep 'is safe' '{THREE}/file' && touch '{THREE}/new'")
 
@@ -268,15 +287,15 @@ in
         client.succeed(f"echo is safe > '{THREE}/file'; sync --file-system '{THREE}'")
         nas.block()
         within_5_seconds(client, f"echo will be lost > '{THREE}/file'")
-        # The pod can go, but not the volume.
-        volume.unpublish(THREE)
-        t.assertIn("node abandon", expect_error("Unavailable", volume.unstage))
+        for leave in [lambda: volume.unpublish(THREE), volume.unstage]:
+            t.assertIn("node abandon", expect_error("Unavailable", leave))
         client.fail(f"echo wrong | {abandon}")
         t.assertEqual(connections(), [export.nqn])
         output = client.succeed(abandon_confirmed)
         print(output)
         t.assertIn("IS LOST", output)
-        t.assertEqual((layers(volume.staging), connections()), (0, []))
+        t.assertEqual((layers(volume.staging), layers(THREE), connections()), (0, 1, []))
+        volume.unpublish(THREE)
         t.assertIn("not on this node", client.succeed(abandon_confirmed))
         volume.unstage()
         nas.unblock()
@@ -316,22 +335,48 @@ in
         volume.publish(export, THREE)
         t.assertIn("again", read(f"{THREE}/file"))
 
+    with subtest("nothing is given up if the connection works again before the answer"):
+        # As above: for the write below, the kernel must not need anything from the NAS.
+        client.succeed(f"echo before the failure >> '{THREE}/file'; sync --file-system '{THREE}'")
+        nas.block()
+        within_5_seconds(client, f"echo waiting for the NAS >> '{THREE}/file'")
+        client.wait_until_succeeds("grep connecting /sys/class/nvme/nvme*/state", timeout=timedelta(seconds=60))
+        begin_to_abandon()
+        t.assertIn("state Connecting", client.succeed("cat /tmp/late"))
+        nas.unblock()
+        client.wait_until_succeeds("grep live /sys/class/nvme/nvme*/state", timeout=timedelta(seconds=60))
+        confirm_too_late()
+        t.assertEqual((layers(volume.staging), connections()), (1, [export.nqn]))
+        # The pod goes on, and nothing is lost.
+        client.succeed(f"echo works again >> '{THREE}/file' && sync --file-system '{THREE}'")
+        client.succeed("echo 3 > /proc/sys/vm/drop_caches")
+        t.assertEqual(read(f"{THREE}/file").splitlines()[-2:], ["waiting for the NAS", "works again"])
+
     with subtest("nothing is given up if the volume has been repaired before the answer"):
-        client.succeed(
-            "mkfifo /tmp/answer",
-            f"(sleep infinity > /tmp/answer & {abandon} < /tmp/answer || echo exit code $?) > /tmp/late 2>&1 &",
-        )
-        client.wait_until_succeeds("grep 'type the volume' /tmp/late", timeout=SOON)
+        begin_to_abandon()
         export.withdraw()
         wait_until_disk_is_gone()
         export = Export("second", 2, client, export.file)
         export.create()
         volume.publish(export, THREE)
-        client.succeed(f"echo {volume.volume_id} > /tmp/answer")
-        client.wait_until_succeeds("grep 'exit code 1' /tmp/late", timeout=SOON)
-        t.assertIn("nothing was changed", client.succeed("cat /tmp/late"))
+        confirm_too_late()
         t.assertEqual((layers(volume.staging), layers(THREE), connections()), (2, 4, [export.nqn]))
         t.assertIn("again", read(f"{THREE}/file"))
+        volume.unpublish(THREE)
+        volume.unstage()
+
+    with subtest("the log tells what a check has repaired"):
+        export.withdraw()
+        # The file's name stays, but not what it stands for. And ext4 is marked as damaged, so that the check looks.
+        nas.succeed(f"debugfs -w -R 'clri file' {export.file}", f"debugfs -w -R 'ssv state 2' {export.file}", "sync")
+        export = Export("second", 3, client, export.file)
+        export.create()
+        volume.publish(export, THREE)
+        client.fail(f"test -e '{THREE}/file'")
+        lines = client.succeed("journalctl --sync; journalctl --unit node-plugin --output cat").splitlines()
+        [warning] = [line for line in lines if "Entry 'file'" in line]
+        for part in ["WARN", "the check has repaired errors in the file system", volume.volume_id]:
+            t.assertIn(part, warning)
         volume.unpublish(THREE)
         volume.unstage()
 

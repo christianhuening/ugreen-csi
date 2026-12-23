@@ -297,7 +297,8 @@ Connecting and mounting:
 4. Set the disk's I/O timeout to 600 seconds and switch discard off. The default is 30 seconds. In a VM test,
    a disk slower than the timeout (there shortened to 4 seconds) left up to three copies of the same write in
    flight at once. With 600 seconds the same stall was only a wait.
-5. Run `e2fsck -p`. If there is no ext4, or errors remain, **stop with a clear message**. Then mount. If the
+5. Run `e2fsck -p`. If there is no ext4, or errors remain, **stop with a clear message**. If it has repaired errors,
+   write its output to the log as a warning, because such a repair can remove a damaged file. Then mount. If the
    connection was left over and the disk is still mounted somewhere on the node, leave the check out: `e2fsck`
    refuses such a disk, and one more mount only shows the file system that the kernel already has open.
 
@@ -314,7 +315,8 @@ staging mount.
 **Every mount in a pod's directory is independent of the others.** With ordinary bind mounts, Linux would link
 the staging path and all pod directories, and unpublishing one pod would also unmount the disk for the staging
 path and for other pods. The plugin therefore clones the staging mount (`open_tree`), makes the clone private
-(`mount_setattr`) and then moves it into place (`move_mount`). Unpublishing unmounts until nothing is left.
+(`mount_setattr`) and then moves it into place (`move_mount`). Unpublishing unmounts until nothing is left, but not
+before everything has reached the NAS (see "On the node: unpublish and unstage").
 
 ## Detaching: the fence
 
@@ -342,18 +344,34 @@ seconds the agent answers with an error, and the volume stays in `detaching`, sh
 be attached anywhere until the call returns or the NAS restarts. Other volumes carry on. The agent never
 writes 0 to `enable`, because that would block all volumes during the wait.
 
-### On the node: unstage
+### On the node: unpublish and unstage
 
-The plugin finds the volume's disks through `/sys` by volume ID, not by what is visible at the staging path.
+**A pod keeps its directory until everything that was written has reached the NAS.** So `NodeUnpublishVolume` begins
+with step 1 below, with the same errors, and only then takes the volume out of the pod's directory. As long as that
+fails, the deleted pod stays in Kubernetes. Unstage alone could not keep the volume: after a restart, the kubelet
+knows only the volumes that it finds in the directories of pods. It would never ask for unstage again, and Kubernetes
+would detach a volume that still has something to write. In a VM test, a restart of k3s cost a line of a file in this
+way. Unstage writes back once more, because others can have written since. If somebody has mounted something else over
+the disk in the pod's directory, unpublish writes back through the staging path. If that does not show the disk either,
+unpublish fails and changes nothing.
+
+The plugin finds the volume's disks through `/sys` by volume ID, not by what is visible at the staging path. Unstage
+takes these steps:
 
 1. Write everything back (`syncfs`, then `fsync` on the root directory) and check the result. The second call is
    needed: when ext4 has stopped after an error, Linux 6.12 reports success for `syncfs` although it writes nothing.
-   A dead disk skips this step. Linux reports a lost write only once, so the plugin notes it in its memory and in its
-   record of the volume, as soon as Linux tells it and also if no call waits for it any more. Every later call then
-   fails as well, until somebody gives the volume up with the command below. **One exception:** when the disk is gone
-   or replaced, for example after a restart of the NAS, the note ends too. Then only a warning in the plugin's log still
-   tells of the loss. Only an error of these two calls counts as a lost write. After every other failure, for example if
-   somebody kills the process that writes back, the next call tries it again.
+   Linux reports a lost write only once, so the plugin notes it in its memory and in its record of the volume, as soon
+   as Linux tells it and also if no call waits for it any more. Every later call then fails as well, until somebody
+   gives the volume up with the command below. Only an error of these two calls counts as a lost write. After every
+   other failure, for example if somebody kills the process that writes back, the next call tries it again.
+   - **While the connection to the NAS is down**, do not begin, but answer at once that not everything has reached the
+     NAS yet. Linux writes everything back by itself when the connection works again, and asking before that would
+     only leave a process behind that nobody can end. This answer also comes before that of a noted loss: whoever
+     gives the volume up would also lose what can still arrive. The loss is reported when the connection works again.
+   - **A dead disk** skips this step, and the call succeeds: when the disk is gone or replaced, for example after a
+     restart of the NAS, waiting does not help any more. A noted loss ends with it. Only warnings in the plugin's log
+     still tell of it: one of the noted loss, and one that whatever had not reached the NAS before that is lost. The
+     plugin does not know whether there was anything.
 2. Unmount until nothing is left. After a repair there are several layers.
 3. Open every disk of this volume that still exists exclusively. Only the answer "busy" means that something
    still has the file system mounted, for example a monitoring pod, or that an unmount from before a restart of the
@@ -362,19 +380,21 @@ The plugin finds the volume's disks through `/sys` by volume ID, not by what is 
    call, skips this step.
 4. Delete the connections and wait until they are gone.
 
-Steps 1 and 2 run in a separate process with a time limit, because they hang while the NAS is away. In that
-situation the driver reports an error and retries. **It never gives a volume up by itself**, however long that takes:
-only a person may decide that unwritten data is lost.
+Steps 1 and 2 run in a separate process with a time limit, because they hang if the NAS goes away meanwhile. The node
+needs a few seconds to notice that. In that situation the driver reports an error and retries. **It never gives a
+volume up by itself**, however long that takes: only a person may decide that unwritten data is lost.
 
 **ext4 can stop after an error** while the NAS answers normally. It then writes nothing any more, also not what
-applications wrote shortly before, and step 1 can never succeed. The plugin does not unmount such a volume by
-itself. It says what has happened and names the command below. The next mount checks and repairs the file system.
+applications wrote shortly before, and step 1 can never succeed. The plugin does not unmount such a volume by itself,
+also not in the directory of a deleted pod. It says what has happened and names the command below. The next mount
+checks and repairs the file system.
 
 For the cases that somebody has to force, there is a documented command, `ugreen-csi node abandon <volume>`:
 
 1. It lists the volume's connections and mounts on this node and asks for the volume's ID.
 2. After the answer it looks again. If something new is there, for example because the plugin has repaired the
-   volume in the meantime, it changes nothing.
+   volume in the meantime, it changes nothing. A connection that was down and works again counts as new, too: what the
+   person wanted to give up can arrive now.
 3. It deletes the connections and then takes the dead mounts away, but not those in the pods' directories. A
    restarting container would otherwise find an empty directory there.
 
@@ -447,12 +467,13 @@ Two rules for `ListVolumes`:
 | What happens | What the driver does |
 |---|---|
 | Network cut, NAS keeps running | The node reconnects and carries on. Nothing was lost. After more than six to seven minutes Kubernetes may restart the database, because its liveness probe waited too long |
+| A pod is deleted while the NAS is away or cannot be reached | The pod and its volume stay on the node until everything has arrived, the disk is gone, or a person runs `node abandon`. `kubectl drain` waits as well. Kubernetes makes no event for this; the reason is in the plugin's log. A restart of the kubelet or of the plugin changes nothing about it |
 | Agent stops, crashes or is updated | Volumes keep working. At start the agent compares its records with the kernel, by fixed rules: a complete export that matches is adopted. An `attached` volume with a missing or incomplete export is fenced and becomes `detached`, and Kubernetes attaches it afresh. `attaching` and `detaching` go forward through the fence. An export with this agent's instance ID but without a record is fenced and removed. If it finds exports of this driver with another instance ID, it changes nothing and refuses to start. It never clears or rebuilds an export under an old name |
 | A node dies | Kubernetes does not move its volumes by itself. After you have confirmed that the node is off, set the `out-of-service` taint. Force-deleting the pod works too, about 6 minutes later. Detaching then cuts the node off, even if it is still running |
 | A cut-off node comes back | Its old name is refused, its queued writes fail, and it drops the disk |
 | A container on the node restarts | It gets the current mount |
-| ext4 on the node stops after an error in the file system | Pods that have the volume can still read it. It is given to no further pod, and unstage fails with a message that names `node abandon`. Before Linux 6.15 the node cannot see this state: a further pod still gets the volume, and unstage reports a general write error |
-| The NAS's disk refuses a write of a node | The application learns of it only if it waits for the write, as with any disk. Unstage fails from then on with a message that names `node abandon`, also after a restart of the plugin. This ends when the disk is gone, for example after a restart of the NAS: then only a warning in the plugin's log tells of the loss |
+| ext4 on the node stops after an error in the file system | Pods that have the volume can still read it. It is given to no further pod. A deleted pod stays, because unpublish fails, like unstage, with a message that names `node abandon`. Before Linux 6.15 the node cannot see this state: a further pod still gets the volume, and both calls report a general write error |
+| The NAS's disk refuses a write of a node | The application learns of it only if it waits for the write, as with any disk. Unpublish and unstage fail from then on with a message that names `node abandon`, also after a restart of the plugin. So the next pod of this volume that is deleted on this node stays, whichever one has written. This ends when the disk is gone, for example after a restart of the NAS: then only a warning in the plugin's log tells of the loss |
 | The backing file is missing or has the wrong size | The volume is not exported, with a clear error. The agent never creates a replacement |
 | The NAS volume fills up through other data | Volumes keep their reserved space |
 | The NAS gets a new address | Volumes wait. The NAS needs a fixed address, and the README says so |
@@ -468,7 +489,13 @@ Two rules for `ListVolumes`:
 - **The fence** has a tiny theoretical race in the kernel's code. Closing the connections first makes it very
   unlikely.
 - **Two pods on one node.** `ReadWriteOnce` allows this, and two PostgreSQL servers on one data directory
-  damage it. The README and the PostgreSQL recipe use `ReadWriteOncePod`.
+  damage it. The installation guide and the PostgreSQL example use `ReadWriteOncePod`.
+- **Kubernetes detaches by force.** If a pod with a volume has ended more than six minutes ago and its node is
+  `NotReady`, Kubernetes detaches the volume without asking the node, also if the pod still waits for its write-back.
+  With the `out-of-service` taint it does so at once. What the node has not written back by then is lost. Nothing on
+  the node can prevent that. What an application has flushed is safe. The option `disable-force-detach-on-timeout` of
+  the controller manager forbids it, except for the taint. The installation guide recommends it. The price: the volumes
+  of a dead node then always wait for the taint.
 - **Two machines with the same node name** count as one node and could both write. A replaced node must be
   switched off before its name is used again.
 
@@ -657,3 +684,11 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
 18. The rule of three answers has a limit, which is now named: three lost answers in a row need a person.
 19. The plugin remembers that a write was lost, until a person gives the volume up or the disk is gone. Linux reports it
     only once, so in a VM test the second unstage succeeded and gave the volume up without a word.
+20. A request for a smaller size changes nothing and succeeds, and the answer has the real size (2026-12-23).
+21. Unpublish writes the volume back before the pod loses its directory, and a deleted pod stays until that has
+    worked. Before, only unstage did it. The final review showed in VM tests that Kubernetes detaches such a volume
+    when the kubelet restarts, and that unwritten data was lost without an error (2026-12-23).
+22. While the connection to the NAS is down, neither call begins to write back. It would only leave a process behind
+    that nobody can end (2026-12-23).
+23. `node abandon` changes nothing if the connection works again when the person answers (2026-12-23).
+24. What the check of the file system has repaired before a mount is a warning in the log (2026-12-23).

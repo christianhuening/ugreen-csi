@@ -3,9 +3,6 @@
 use tonic::{Code, Request, Response, Status};
 
 use super::agent_client::AgentClient;
-use super::requirements::{
-    capacity, check_capabilities, check_capability, claim, missing, size_to_request,
-};
 use crate::call_log::CallLog;
 use crate::names::VolumeId;
 use crate::proto::agent;
@@ -23,6 +20,9 @@ use crate::proto::csi::{
     Volume,
 };
 use crate::publish_context::PublishContext;
+use crate::requirements::{
+    capacity, check_capabilities, check_capability, claim, missing, size_to_request,
+};
 
 const CAPABILITIES: [rpc::Type; 6] = [
     rpc::Type::CreateDeleteVolume,

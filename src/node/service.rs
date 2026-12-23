@@ -14,7 +14,6 @@ use super::machine::Machine;
 use super::mounts::MountOptions;
 use super::volume::{self, PublishCall, StageCall, VolumeError};
 use crate::call_log::CallLog;
-use crate::controller::requirements::{capacity, check_capability, missing};
 use crate::names::VolumeId;
 use crate::proto::csi::node_server::Node;
 use crate::proto::csi::node_service_capability::{Rpc, Type, rpc};
@@ -29,6 +28,7 @@ use crate::proto::csi::{
     NodeUnstageVolumeRequest, NodeUnstageVolumeResponse, VolumeCapability, VolumeUsage,
 };
 use crate::publish_context::PublishContext;
+use crate::requirements::{capacity, check_capability, missing};
 
 const CAPABILITIES: [rpc::Type; 5] = [
     rpc::Type::StageUnstageVolume,
@@ -119,7 +119,7 @@ impl<ThisMachine: Machine> Node for NodeService<ThisMachine> {
         };
         let machine = self.machine.clone();
         self.change(log, volume, async move {
-            volume::unpublish(&*machine, &target).await?;
+            volume::unpublish(&*machine, volume, &target).await?;
             Ok(NodeUnpublishVolumeResponse {})
         })
         .await

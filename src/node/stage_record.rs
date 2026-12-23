@@ -140,12 +140,18 @@ impl StageRecords {
         generation: Generation,
         mount: &MountEntry,
     ) -> WriteBack {
-        let staged = StagedVolume {
+        let mut staged = StagedVolume {
             generation,
             device: mount.device,
             staging: mount.mount_point.clone(),
             write_error: None,
         };
+        // The disk can also be written back through the directory of a pod.
+        if let Some(recorded) = self.staged_volume(volume)
+            && recorded.is_same_disk(&staged)
+        {
+            staged.staging = recorded.staging;
+        }
         let mut disks = self.disks();
         // What an earlier attempt has found lost stays lost.
         let is_known = disks
@@ -411,6 +417,26 @@ mod tests {
             .unwrap();
         assert_eq!(records.write_error(VOLUME, DISK), None);
         assert_eq!(stored(), None);
+    }
+
+    /// `node abandon` looks for the mounts of a dead disk at the staging path, wherever the disk was written back.
+    #[test]
+    fn writing_back_through_another_mount_keeps_the_staging_path() {
+        test_log::start();
+        let plugin_directory = tempfile::tempdir().unwrap();
+        let records = StageRecords::open(plugin_directory.path()).unwrap();
+        records.store(VOLUME, &staged(3, DISK)).unwrap();
+        let in_pod = MountEntry {
+            mount_point: PathBuf::from("/kubelet/pods/one"),
+            ..mount_of(DISK)
+        };
+        let write_back = records.begin_write_back(VOLUME, Generation(3), &in_pod);
+        write_back.note_lost_write("I/O error");
+        let expected = StagedVolume {
+            write_error: Some("I/O error".to_string()),
+            ..staged(3, DISK)
+        };
+        assert_eq!(records.staged_volume(VOLUME), Some(expected));
     }
 
     #[test]

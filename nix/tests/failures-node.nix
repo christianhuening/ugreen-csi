@@ -91,20 +91,23 @@ in
         client.succeed(f"echo is safe > {directory}/file; sync --file-system {directory}")
         client.succeed(f"echo is not > {directory}/late; echo a test > /sys/fs/ext4/nvme*/trigger_fs_error")
         client.fail(f"touch {directory}/new")
-        volume.unpublish(directory)
         for _ in range(2):
-            for _ in range(20):
-                message = expect_error("Unavailable", volume.unstage)
-                t.assertIn(f"`ugreen-csi node abandon {volume.volume_id}`", message)
-            t.assertEqual(mounts_of(volume), [volume.staging])
+            for _ in range(10):
+                for leave in [lambda: volume.unpublish(directory), volume.unstage]:
+                    message = expect_error("Unavailable", leave)
+                    t.assertIn(f"`ugreen-csi node abandon {volume.volume_id}`", message)
+            t.assertEqual(set(mounts_of(volume)), {volume.staging, directory})
             restart_plugin()
         output = client.succeed(
             "env UGREEN_CSI_STATE_DIRECTORY=/var/lib/ugreen-csi"
             f" ugreen-csi node abandon {volume.volume_id} --confirm {volume.volume_id}"
         )
         t.assertIn("IS LOST", output)
-        t.assertEqual(mounts_of(volume), [])
+        # A restarting container must not find an empty directory. Now Kubernetes can take the pod away.
+        t.assertEqual(mounts_of(volume), [directory])
         client.fail("ls /dev/nvme*n*")
+        volume.unpublish(directory)
+        t.assertEqual(mounts_of(volume), [])
         volume.unstage()
         volume.detach()
 

@@ -83,6 +83,12 @@ def let_writes_hang(spot: int) -> None:
     change_disk(spot, delay(spot, 3_600_000))
 
 
+def wait_for_hanging_write() -> None:
+    """Returns when at least one write hangs in the spot of `let_writes_hang`."""
+    # The device mapper shows how many reads, writes and flushes it holds back.
+    nas.wait_until_succeeds("dmsetup status --noflush volume1 | grep --extended-regexp ' delay [0-9]+ [1-9]'", timeout=30)
+
+
 def delay(spot: int, milliseconds: int) -> str:
     """A target of the device mapper that holds every write back for this long, but no read and no flush."""
     return f"delay {DISK} {spot} 0 {DISK} {spot} {milliseconds} {DISK} {spot} 0"

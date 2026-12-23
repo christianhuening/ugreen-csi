@@ -18,9 +18,15 @@
 //! 7. [`filesystem::grow_if_smaller`] and [`filesystem::apply_group`].
 //! 8. [`mounts::place_private_clone`] shows the staging mount in the pod's directory.
 //!
+//! Taking it out of a pod's directory takes these:
+//!
+//! 1. [`filesystem::sync`] through the staging mount, unless the disk is dead or dies meanwhile. A lost write is noted in
+//!    the stage record. While the connection is down, stop here.
+//! 2. [`mounts::unmount_all`] for the pod's directory.
+//!
 //! Unstaging it takes these:
 //!
-//! 1. [`filesystem::sync`], unless the disk is dead or dies meanwhile. A lost write is noted in the stage record.
+//! 1. The same [`filesystem::sync`] once more, because other pods can have written since.
 //! 2. [`mounts::unmount_all`].
 //! 3. [`nvme::NvmeHost::disk_use`] for every disk of the volume. If one is busy, stop here.
 //! 4. [`nvme::NvmeHost::delete_and_wait`] for every connection of the volume.

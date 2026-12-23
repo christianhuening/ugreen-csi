@@ -5,6 +5,7 @@
 ///
 /// If the plugin ends right before any of them, the next call has to find a state that it can go on from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "test-support"), derive(clap::ValueEnum))]
 pub enum Step {
     DeleteOldConnection,
     Connect,
@@ -20,9 +21,10 @@ pub enum Step {
     ShowInPod,
     /// Everything is done, but Kubernetes does not know it yet.
     Answer,
+    /// Both when the volume leaves a pod and when it leaves the node.
+    WriteBack,
     /// Takes the volume out of the pod's directory.
     Unpublish,
-    WriteBack,
     Unmount,
     /// Looks whether something still uses the disk.
     AskForUse,
@@ -31,49 +33,12 @@ pub enum Step {
     Forget,
 }
 
-#[cfg(feature = "test-support")]
-impl Step {
-    const ALL: [Self; 17] = [
-        Self::DeleteOldConnection,
-        Self::Connect,
-        Self::FindDisk,
-        Self::Tune,
-        Self::Check,
-        Self::Record,
-        Self::Mount,
-        Self::Grow,
-        Self::ApplyGroup,
-        Self::ShowInPod,
-        Self::Answer,
-        Self::Unpublish,
-        Self::WriteBack,
-        Self::Unmount,
-        Self::AskForUse,
-        Self::DeleteConnection,
-        Self::Forget,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::DeleteOldConnection => "delete-old-connection",
-            Self::Connect => "connect",
-            Self::FindDisk => "find-disk",
-            Self::Tune => "tune",
-            Self::Check => "check",
-            Self::Record => "record",
-            Self::Mount => "mount",
-            Self::Grow => "grow",
-            Self::ApplyGroup => "apply-group",
-            Self::ShowInPod => "show-in-pod",
-            Self::Answer => "answer",
-            Self::Unpublish => "unpublish",
-            Self::WriteBack => "write-back",
-            Self::Unmount => "unmount",
-            Self::AskForUse => "ask-for-use",
-            Self::DeleteConnection => "delete-connection",
-            Self::Forget => "forget",
-        }
-    }
+/// How the VM tests write a step.
+#[cfg(any(test, feature = "test-support"))]
+fn name(step: Step) -> String {
+    clap::ValueEnum::to_possible_value(&step)
+        .map(|value| value.get_name().to_string())
+        .unwrap_or_default()
 }
 
 /// Called right before a step. Does nothing, except in the VM tests: there, an environment variable can name a step.
@@ -85,11 +50,11 @@ pub fn before(_step: Step) {}
 #[cfg(feature = "test-support")]
 pub fn before(step: Step) {
     if *STOP_AT == Some(step) {
-        eprintln!("stopped before the step {} as asked", step.name());
+        eprintln!("stopped before the step {} as asked", name(step));
         std::process::exit(EXIT_CODE_STOPPED);
     }
     if *WAIT_AT == Some(step) {
-        eprintln!("waiting before the step {} as asked", step.name());
+        eprintln!("waiting before the step {} as asked", name(step));
         // The other calls go on meanwhile, also on a machine with a single processor.
         tokio::task::block_in_place(|| {
             while !std::path::Path::new("/run/go-on").exists() {
@@ -112,12 +77,36 @@ static WAIT_AT: std::sync::LazyLock<Option<Step>> =
 
 #[cfg(feature = "test-support")]
 fn step_in(variable: &str) -> Option<Step> {
-    let name = std::env::var(variable).ok()?;
-    let step = Step::ALL.into_iter().find(|step| step.name() == name);
+    let wanted = std::env::var(variable).ok()?;
+    let steps = <Step as clap::ValueEnum>::value_variants();
+    let step = steps.iter().copied().find(|step| name(*step) == wanted);
     if step.is_none() {
-        let names = Step::ALL.map(Step::name);
-        eprintln!("{variable} is {name:?}, but the steps are {names:?}");
+        let names: Vec<String> = steps.iter().copied().map(name).collect();
+        eprintln!("{variable} is {wanted:?}, but the steps are {names:?}");
         std::process::exit(2);
     }
     step
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use clap::ValueEnum;
+
+    use super::*;
+
+    /// Whoever adds a step also has to add it to a test that ends or holds up the plugin there.
+    #[test]
+    fn vm_tests_know_every_step() {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("nix/tests");
+        let lists = ["failures-steps.nix", "failures-interrupted.nix"]
+            .map(|file| fs::read_to_string(tests.join(file)).unwrap())
+            .concat();
+        for step in Step::value_variants() {
+            let quoted = format!("\"{}\"", name(*step));
+            assert!(lists.contains(&quoted), "no VM test has the step {quoted}");
+        }
+    }
 }

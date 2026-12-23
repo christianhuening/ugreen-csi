@@ -4,7 +4,6 @@
 pub(crate) mod agent_client;
 #[cfg(test)]
 mod fake_agent;
-pub(crate) mod requirements;
 mod service;
 
 use std::path::Path;

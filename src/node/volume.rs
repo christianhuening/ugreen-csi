@@ -15,7 +15,9 @@ use super::filesystem::{CheckError, CheckResult, CheckedDisk, GrowError};
 use super::helper::HelperError;
 use super::machine::Machine;
 use super::mounts::{MountEntry, MountOptions};
-use super::nvme::{ConnectError, ConnectRequest, DeleteError, Disk, DiskUse, FindDiskError};
+use super::nvme::{
+    ConnectError, ConnectRequest, ControllerState, DeleteError, Disk, DiskUse, FindDiskError,
+};
 use super::step::{self, Step};
 use crate::names::{Generation, VolumeId};
 use crate::publish_context::PublishContext;
@@ -88,13 +90,10 @@ pub enum VolumeError {
     #[error("the volume is mounted read-only, so its file system cannot grow")]
     ReadOnly,
     #[error(
-        "not everything has reached the NAS yet: {source}. If waiting does not help, for example because the NAS never \
+        "not everything has reached the NAS yet: {reason}. If waiting does not help, for example because the NAS never \
          comes back, `ugreen-csi node abandon {volume}` in the node plugin's container gives the unwritten data up"
     )]
-    NotWrittenBack {
-        volume: VolumeId,
-        source: HelperError,
-    },
+    NotWrittenBack { volume: VolumeId, reason: String },
     #[error(
         "something that was written to this volume could not be stored and is lost: {reason}. Waiting does not bring it \
          back. `ugreen-csi node abandon {volume}` in the node plugin's container accepts that and releases the volume"
@@ -291,11 +290,57 @@ fn ensure_ready(machine: &impl Machine) -> Result<(), VolumeError> {
     }
 }
 
-/// Takes the volume out of a pod's directory and removes the directory.
-pub async fn unpublish(machine: &impl Machine, target: &Path) -> Result<(), VolumeError> {
+/// Takes the volume out of a pod's directory and removes the directory. Success means that everything has reached the
+/// NAS, or that the disk was gone.
+///
+/// It cannot leave the writing to [`unstage`]: after a restart, the kubelet knows only the volumes that it finds in the
+/// directories of pods. It would never ask for [`unstage`] again, and Kubernetes would detach the volume.
+pub async fn unpublish(
+    machine: &impl Machine,
+    volume: VolumeId,
+    target: &Path,
+) -> Result<(), VolumeError> {
+    let path = path_to_write_back(machine, volume, target)?;
+    write_back(machine, volume, &path).await?;
     step::before(Step::Unpublish);
-    machine.unmount_all(target).await?;
+    let unmounting = machine.unmount_all(target).await;
+    unmounting.map_err(|source| explain_waiting(volume, source))?;
     Ok(machine.remove_directory(target)?)
+}
+
+/// Where the disk of a pod can be reached: at the staging path, so that this call and [`unstage`] wait for the same
+/// process, or else in the pod's own directory, for example because the staging path already shows a newer disk.
+fn path_to_write_back(
+    machine: &impl Machine,
+    volume: VolumeId,
+    target: &Path,
+) -> Result<PathBuf, VolumeError> {
+    let own_directory = target.to_path_buf();
+    let layers = machine.disks_at(target)?;
+    let disks = machine.disks_of(volume)?;
+    let Some(disk) = disks.iter().find(|disk| layers.contains(&disk.device)) else {
+        // It is gone, or was never there.
+        return Ok(own_directory);
+    };
+    let candidates = machine.staging_path(volume).into_iter();
+    for path in candidates.chain([own_directory]) {
+        let top = machine.top_mount(&path)?;
+        if top.is_some_and(|mount| mount.device == disk.device) {
+            return Ok(path);
+        }
+    }
+    // Somebody has mounted something else over it, and unmounting would take both away.
+    Err(VolumeError::ForeignDisk(target.to_path_buf()))
+}
+
+/// The NAS can also go away when everything has been written back. What waits for it then, a person can end.
+fn explain_waiting(volume: VolumeId, source: HelperError) -> VolumeError {
+    if matches!(source, HelperError::TimedOut { .. }) {
+        let reason = source.to_string();
+        VolumeError::NotWrittenBack { volume, reason }
+    } else {
+        VolumeError::Helper(source)
+    }
 }
 
 /// Takes the volume off this node. Success means that everything has reached the NAS, or that the disk was gone.
@@ -305,14 +350,7 @@ pub async fn unstage(
     staging: &Path,
 ) -> Result<(), VolumeError> {
     write_back(machine, volume, staging).await?;
-    // The NAS can also go away after that.
-    let explain = |source: HelperError| {
-        if matches!(source, HelperError::TimedOut { .. }) {
-            VolumeError::NotWrittenBack { volume, source }
-        } else {
-            VolumeError::Helper(source)
-        }
-    };
+    let explain = |source| explain_waiting(volume, source);
     step::before(Step::Unmount);
     // Also if nothing is mounted there any more: an earlier unmount can still be writing.
     machine.unmount_all(staging).await.map_err(explain)?;
@@ -336,13 +374,14 @@ pub async fn unstage(
     Ok(machine.forget(volume)?)
 }
 
+/// Writes back the disk that is mounted at `path`. If it is dead, or none is mounted, there is nothing to do.
 async fn write_back(
     machine: &impl Machine,
     volume: VolumeId,
-    staging: &Path,
+    path: &Path,
 ) -> Result<(), VolumeError> {
     let living_mount = || -> io::Result<Option<(MountEntry, Option<Generation>)>> {
-        let mount = machine.top_mount(staging)?;
+        let mount = machine.top_mount(path)?;
         Ok(match machine.staged_disk(volume, mount.as_ref())? {
             StagedDisk::Mounted {
                 generation,
@@ -352,8 +391,19 @@ async fn write_back(
         })
     };
     let Some((mount, generation)) = living_mount()? else {
+        if machine.top_mount(path)?.is_some() {
+            // Perhaps there was nothing, but nobody has asked the kernel in time.
+            tracing::warn!(%volume, "the disk is gone. Whatever had not reached the NAS before that is lost");
+        }
         return Ok(());
     };
+    // The kernel writes everything back by itself as soon as the connection is there again. Asking before that would
+    // only leave a process behind that nobody can end. This comes before a write that is known to be lost: the message
+    // for that names the command that would also give up what can still arrive.
+    if is_connection_down(machine, volume, generation)? {
+        let reason = "the connection to the NAS is down".to_string();
+        return Err(VolumeError::NotWrittenBack { volume, reason });
+    }
     step::before(Step::WriteBack);
     // If something is lost, this notes it before it returns, so nothing below can make the plugin forget it.
     let Err(source) = machine.sync(volume, generation, &mount).await else {
@@ -374,8 +424,25 @@ async fn write_back(
     match (source, generation) {
         (HelperError::WriteLost(reason), Some(_)) => Err(VolumeError::WriteLost { volume, reason }),
         // Nothing is known to be lost, so the next call tries it again.
-        (source, _) => Err(VolumeError::NotWrittenBack { volume, source }),
+        (source, _) => Err(VolumeError::NotWrittenBack {
+            volume,
+            reason: source.to_string(),
+        }),
     }
+}
+
+/// Whether the kernel is trying to restore the connection of the disk with this generation. A connection that is missing
+/// is not down: then the disk is just disappearing.
+fn is_connection_down(
+    machine: &impl Machine,
+    volume: VolumeId,
+    generation: Option<Generation>,
+) -> io::Result<bool> {
+    let connections = machine.connections_of(volume)?;
+    Ok(connections.iter().any(|connection| {
+        Some(connection.export.generation) == generation
+            && connection.state != ControllerState::Live
+    }))
 }
 
 /// When a disk disappears, work on it fails a moment before the kernel stops showing it.
@@ -453,8 +520,9 @@ fn living_disk_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::fake_machine::{FakeMachine, GIBIBYTE, STAGING, UNKNOWN, VOLUME, attachment};
-    use crate::node::nvme::ControllerState;
+    use crate::node::fake_machine::{
+        FakeMachine, GIBIBYTE, STAGING, State, UNKNOWN, VOLUME, attachment,
+    };
 
     const POD: &str = "/kubelet/pods/one";
     const OTHER_POD: &str = "/kubelet/pods/two";
@@ -804,15 +872,259 @@ mod tests {
         assert_eq!(machine.shown_at(OTHER_POD), Some((2, true)));
     }
 
+    async fn unpublish_volume(machine: &FakeMachine) -> Result<(), VolumeError> {
+        unpublish(machine, VOLUME, Path::new(POD)).await
+    }
+
+    const UNPUBLISH_STEPS: [&str; 3] = [
+        "sync /kubelet/staging",
+        "unmount /kubelet/pods/one",
+        "remove /kubelet/pods/one",
+    ];
+
+    /// A kubelet that restarts afterwards has forgotten the volume, and Kubernetes detaches it. So nothing may be left
+    /// to write.
     #[tokio::test]
-    async fn unpublishing_leaves_the_staging_mount_alone() {
-        let machine = FakeMachine::with_volume(1, &[POD]);
-        unpublish(&machine, Path::new(POD)).await.unwrap();
-        assert_eq!(
-            machine.done(),
-            ["unmount /kubelet/pods/one", "remove /kubelet/pods/one"]
-        );
+    async fn unpublishing_writes_back_first_and_leaves_the_staging_mount_alone() {
+        let machine = FakeMachine::with_volume(1, &[POD, OTHER_POD]);
+        unpublish_volume(&machine).await.unwrap();
+        assert_eq!(machine.done(), UNPUBLISH_STEPS);
         assert_eq!(machine.shown_at(STAGING), Some((1, true)));
+        assert_eq!(machine.shown_at(OTHER_POD), Some((1, true)));
+        // Again, with nothing left to do.
+        unpublish_volume(&machine).await.unwrap();
+        assert_eq!(machine.done(), UNPUBLISH_STEPS[1..]);
+    }
+
+    /// What keeps a volume from being written back, and the error for it.
+    type Obstacle = (fn(&mut State), fn(&VolumeError) -> bool);
+
+    #[tokio::test]
+    async fn a_pod_keeps_its_directory_until_everything_has_reached_the_nas() {
+        let not_written_back =
+            |error: &VolumeError| matches!(error, VolumeError::NotWrittenBack { .. });
+        let obstacles: [Obstacle; 5] = [
+            (|state| state.hangs_at = Some("sync"), not_written_back),
+            (|state| state.fails_at = Some("sync"), not_written_back),
+            (
+                |state| state.connections[0].1 = ControllerState::Connecting,
+                not_written_back,
+            ),
+            (
+                |state| state.lost_write = Some(LOST),
+                |error| matches!(error, VolumeError::WriteLost { .. }),
+            ),
+            (
+                |state| {
+                    state.stopped_after_error = true;
+                    state.fails_at = Some("sync");
+                },
+                |error| matches!(error, VolumeError::FileSystemStopped(_)),
+            ),
+        ];
+        for (put_in_the_way, is_expected) in obstacles {
+            let machine = FakeMachine::with_volume(1, &[POD]);
+            put_in_the_way(&mut machine.state());
+            for _ in 0..2 {
+                let error = unpublish_volume(&machine).await.unwrap_err();
+                assert!(is_expected(&error), "{error}");
+                assert!(names_abandon(&error), "{error}");
+            }
+            assert_eq!(machine.shown_at(POD), Some((1, true)));
+            assert!(
+                !machine.done().iter().any(|step| step.contains(POD)),
+                "the pod's directory was touched"
+            );
+            // `node abandon` deletes the connection, and a restart of the NAS has the same effect.
+            machine.state().connections.clear();
+            unpublish_volume(&machine).await.unwrap();
+            assert_eq!(machine.shown_at(POD), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pod_whose_disk_is_gone_can_go() {
+        let machine = with_dead_disk(1, &[POD]);
+        unpublish_volume(&machine).await.unwrap();
+        assert_eq!(machine.done(), UNPUBLISH_STEPS[1..]);
+
+        let machine = FakeMachine::with_volume(1, &[POD]);
+        machine.state().disk_vanishes_at = Some("sync");
+        unpublish_volume(&machine).await.unwrap();
+        assert_eq!(machine.done(), UNPUBLISH_STEPS);
+        assert_eq!(machine.shown_at(POD), None);
+    }
+
+    /// Another pod has already got the new disk, which has nothing to do with what this one has written.
+    #[tokio::test]
+    async fn a_pod_with_an_old_disk_does_not_wait_for_the_new_one() {
+        let machine = with_dead_disk(1, &[POD, OTHER_POD]);
+        publish(&machine, &publish_call(2, OTHER_POD))
+            .await
+            .unwrap();
+        machine.done();
+        machine.state().hangs_at = Some("sync");
+        unpublish_volume(&machine).await.unwrap();
+        assert_eq!(machine.done(), UNPUBLISH_STEPS[1..]);
+        assert_eq!(machine.shown_at(OTHER_POD), Some((2, true)));
+    }
+
+    /// Without the staging path, the pod's directory shows the same file system.
+    #[tokio::test]
+    async fn a_pod_is_written_back_also_without_a_staging_mount_or_a_record() {
+        for is_record_lost in [true, false] {
+            let machine = FakeMachine::with_volume(1, &[POD]);
+            if is_record_lost {
+                std::fs::remove_dir_all(machine.plugin_directory.path().join("volumes")).unwrap();
+            } else {
+                machine.unmount_all(Path::new(STAGING)).await.unwrap();
+                machine.done();
+            }
+            machine.state().hangs_at = Some("sync");
+            expect_not_written_back(&machine).await;
+            assert_eq!(machine.shown_at(POD), Some((1, true)));
+            assert_eq!(machine.done(), ["sync /kubelet/pods/one"]);
+            // If the pod has the last mount of the disk, its unmount can wait for the NAS as well.
+            machine.state().hangs_at = Some("unmount");
+            for _ in 0..2 {
+                expect_not_written_back(&machine).await;
+                assert_eq!(machine.done().last().unwrap(), UNPUBLISH_STEPS[1]);
+            }
+            machine.state().hangs_at = None;
+            unpublish_volume(&machine).await.unwrap();
+            assert_eq!(machine.done(), UNPUBLISH_STEPS[1..]);
+        }
+    }
+
+    async fn expect_not_written_back(machine: &FakeMachine) {
+        let error = unpublish_volume(machine).await.unwrap_err();
+        assert!(
+            matches!(error, VolumeError::NotWrittenBack { .. }),
+            "{error}"
+        );
+        assert!(names_abandon(&error), "{error}");
+    }
+
+    /// Pods whose directory shows something of somebody else, on top of the volume. A file system without a disk, for
+    /// example a `tmpfs`, looks like a disk that is gone.
+    fn with_covered_pods() -> [FakeMachine; 2] {
+        [true, false].map(|is_disk| {
+            let machine = FakeMachine::with_volume(1, &[POD]);
+            {
+                let mut state = machine.state();
+                state.unknown_disk_is_alive = is_disk;
+                state.mounts.push((PathBuf::from(POD), UNKNOWN));
+            }
+            machine
+        })
+    }
+
+    /// Writing that back says nothing about what the pod has written, but unmounting takes both away.
+    #[tokio::test]
+    async fn a_foreign_mount_on_top_does_not_hide_what_the_pod_has_written() {
+        for machine in with_covered_pods() {
+            machine.state().connections[0].1 = ControllerState::Connecting;
+            expect_not_written_back(&machine).await;
+            assert_eq!(machine.done(), [""; 0]);
+            machine.state().connections[0].1 = ControllerState::Live;
+            unpublish_volume(&machine).await.unwrap();
+            assert_eq!(machine.done(), UNPUBLISH_STEPS);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pod_stays_while_its_disk_cannot_be_reached_below_a_foreign_mount() {
+        for is_staging_covered in [true, false] {
+            for machine in with_covered_pods() {
+                if is_staging_covered {
+                    let staging = PathBuf::from(STAGING);
+                    machine.state().mounts.push((staging, UNKNOWN));
+                } else {
+                    machine.state().mounts.remove(0);
+                }
+                let error = unpublish_volume(&machine).await.unwrap_err();
+                assert!(
+                    matches!(&error, VolumeError::ForeignDisk(path) if path == Path::new(POD)),
+                    "{error}"
+                );
+                assert_eq!(machine.done(), [""; 0]);
+                // Once the volume's disk is gone, for example after `node abandon`, nobody has to wait.
+                machine.state().connections.clear();
+                unpublish_volume(&machine).await.unwrap();
+                assert_eq!(machine.shown_at(POD), None);
+            }
+        }
+    }
+
+    /// Asking would only leave a process behind that nobody can end. The kernel writes everything back by itself as soon
+    /// as the connection is there again.
+    #[tokio::test]
+    async fn nothing_is_written_back_while_the_connection_is_down() {
+        for state in [ControllerState::Connecting, ControllerState::Resetting] {
+            let machine = FakeMachine::with_volume(1, &[POD]);
+            machine.state().connections[0].1 = state;
+            for error in [
+                unpublish_volume(&machine).await.unwrap_err(),
+                unstage_volume(&machine).await.unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, VolumeError::NotWrittenBack { .. }),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("connection to the NAS is down"));
+                assert!(names_abandon(&error), "{error}");
+            }
+            assert_eq!(machine.done(), [""; 0]);
+            machine.state().connections[0].1 = ControllerState::Live;
+            unpublish_volume(&machine).await.unwrap();
+            unstage_volume(&machine).await.unwrap();
+        }
+    }
+
+    /// Whoever hears of the loss gives everything up, also what would still arrive after the end of a network failure.
+    #[tokio::test]
+    async fn a_lost_write_is_reported_only_when_the_nas_is_back() {
+        let machine = FakeMachine::with_volume(1, &[]);
+        machine.state().lost_write = Some(LOST);
+        expect_write_lost(&machine).await;
+        machine.state().connections[0].1 = ControllerState::Connecting;
+        let error = unstage_volume(&machine).await.unwrap_err();
+        assert!(
+            matches!(error, VolumeError::NotWrittenBack { .. }),
+            "{error}"
+        );
+        machine.state().connections[0].1 = ControllerState::Live;
+        expect_write_lost(&machine).await;
+    }
+
+    /// Nobody has asked the kernel, so nobody knows whether there was anything to lose.
+    #[tokio::test]
+    async fn log_tells_that_a_disk_has_gone_before_it_was_written_back() {
+        for is_published in [true, false] {
+            // The fake does not look at the ID, but the lines of the log have it.
+            let volume = VolumeId(uuid::Uuid::new_v4());
+            let machine = FakeMachine::with_volume(1, &[POD]);
+            machine.state().connections[0].1 = ControllerState::Connecting;
+            let take_away = async || {
+                if is_published {
+                    unpublish(&machine, volume, Path::new(POD)).await
+                } else {
+                    unstage(&machine, volume, Path::new(STAGING)).await
+                }
+            };
+            take_away().await.unwrap_err();
+            let lines = || crate::test_log::lines_with(&volume.to_string());
+            assert_eq!(lines(), [""; 0]);
+            machine.state().connections.clear();
+            for _ in 0..2 {
+                take_away().await.unwrap();
+            }
+            let lines = lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            for part in ["WARN", "the disk is gone", "is lost"] {
+                assert!(lines[0].contains(part), "{}", lines[0]);
+            }
+        }
     }
 
     async fn unstage_volume(machine: &FakeMachine) -> Result<(), VolumeError> {
@@ -913,18 +1225,20 @@ mod tests {
         machine.state().lost_write = Some(LOST);
         expect_write_lost(&machine).await;
         expect_write_lost(&machine).await;
-        // Another pod has the volume in between.
+        // Another pod has the volume in between. It cannot leave either.
         publish(&machine, &publish_call(1, POD)).await.unwrap();
-        unpublish(&machine, Path::new(POD)).await.unwrap();
         machine.restart_plugin();
         machine.done();
+        let error = unpublish_volume(&machine).await.unwrap_err();
+        assert!(matches!(error, VolumeError::WriteLost { .. }), "{error}");
+        assert_eq!(machine.shown_at(POD), Some((1, true)));
         expect_write_lost(&machine).await;
         // What was written since then is not lost as well.
-        assert_eq!(machine.done(), ["sync /kubelet/staging"]);
+        assert_eq!(machine.done(), ["sync /kubelet/staging"; 2]);
 
         // Once the disk is gone, or replaced, there is nothing left to give up.
         publish(&machine, &publish_call(2, POD)).await.unwrap();
-        unpublish(&machine, Path::new(POD)).await.unwrap();
+        unpublish_volume(&machine).await.unwrap();
         unstage_volume(&machine).await.unwrap();
     }
 
@@ -933,7 +1247,7 @@ mod tests {
     async fn a_lost_write_that_cannot_be_stored_is_not_forgotten() {
         let mut machine = FakeMachine::with_volume(1, &[]);
         let records = machine.plugin_directory.path().join("volumes");
-        std::fs::remove_dir(&records).unwrap();
+        std::fs::remove_dir_all(&records).unwrap();
         machine.state().lost_write = Some(LOST);
         for _ in 0..3 {
             expect_write_lost(&machine).await;

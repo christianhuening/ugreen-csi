@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use super::DeviceNumber;
 use super::mounts::{self, MountEntry};
-use super::nvme::{Connection, DeleteError, NvmeHost};
+use super::nvme::{Connection, ControllerState, DeleteError, NvmeHost};
 use super::stage_record::StageRecords;
 use crate::names::VolumeId;
 
@@ -124,11 +124,16 @@ impl Holdings {
         mount_points.partition(|mount_point| is_in_pod(mount_point))
     }
 
-    /// Whether nothing is here that `announced` did not have. It does no harm if something has gone.
+    /// Whether nothing is here that `announced` did not have, and no connection works again that did not. It does no
+    /// harm if something has gone.
     fn is_part_of(&self, announced: &Self) -> bool {
         let is_connection_known = |connection: &Connection| {
             announced.connections.iter().any(|known| {
+                // What a person wanted to give up can arrive now.
+                let has_come_back = connection.state == ControllerState::Live
+                    && known.state != ControllerState::Live;
                 (&known.controller, known.export) == (&connection.controller, connection.export)
+                    && !has_come_back
             })
         };
         let is_mount_known = |mount: &MountEntry| {
@@ -193,7 +198,6 @@ mod tests {
     use super::*;
     use crate::node::fake_machine::attachment;
     use crate::node::mounts::Propagation;
-    use crate::node::nvme::ControllerState;
 
     const STAGING: &str = "/kubelet/plugins/globalmount";
     const POD: &str = "/kubelet/pods/one/volumes/mount";
@@ -239,11 +243,20 @@ mod tests {
         let new_connection = connection(2, ControllerState::Live);
         let new_mount = mount(STAGING, 3);
         for changed in [
+            // It works again, so what is still waiting can arrive.
+            holdings(&[connection(1, ControllerState::Live)], &old_mounts),
             holdings(&[new_connection], &old_mounts),
             holdings(&[], &[&old_mounts[..], &[new_mount]].concat()),
             holdings(&[], &[mount("/kubelet/pods/two/volumes/mount", 1)]),
         ] {
             assert!(!changed.is_part_of(&announced));
+        }
+
+        // After a lost write, a connection that works is given up knowingly.
+        let announced = holdings(&[connection(1, ControllerState::Live)], &old_mounts);
+        for state in [ControllerState::Live, ControllerState::Connecting] {
+            let unchanged = holdings(&[connection(1, state)], &old_mounts);
+            assert!(unchanged.is_part_of(&announced));
         }
     }
 

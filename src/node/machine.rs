@@ -18,7 +18,7 @@ use super::nvme::{
     TunedDisk,
 };
 use super::stage_record::StageRecords;
-use super::{on_blocking_thread, while_doing};
+use super::{DeviceNumber, on_blocking_thread, while_doing};
 use crate::names::{ExportName, Generation, VolumeId};
 
 /// How long to wait for the kernel or the NAS. Kubernetes waits for two minutes for an answer. What takes longer
@@ -43,9 +43,13 @@ pub trait Machine: Send + Sync + 'static {
     fn problem(&self) -> Option<String>;
 
     fn top_mount(&self, path: &Path) -> io::Result<Option<MountEntry>>;
+    /// All disks that are mounted at a path, also those that another mount covers.
+    fn disks_at(&self, path: &Path) -> io::Result<Vec<DeviceNumber>>;
     /// The paths other than `staging` at which the volume is mounted.
     fn mounted_elsewhere(&self, volume: VolumeId, staging: &Path) -> io::Result<BTreeSet<PathBuf>>;
     fn staged_disk(&self, volume: VolumeId, mount: Option<&MountEntry>) -> io::Result<StagedDisk>;
+    /// Where the volume was staged last, or `None` if no usable record tells it.
+    fn staging_path(&self, volume: VolumeId) -> Option<PathBuf>;
 
     fn connections_of(&self, volume: VolumeId) -> io::Result<Vec<Connection>>;
     fn disks_of(&self, volume: VolumeId) -> io::Result<Vec<Disk>>;
@@ -120,6 +124,10 @@ impl Machine for ThisNode {
         mounts::top_mount(path)
     }
 
+    fn disks_at(&self, path: &Path) -> io::Result<Vec<DeviceNumber>> {
+        mounts::disks_at(path)
+    }
+
     fn mounted_elsewhere(&self, volume: VolumeId, staging: &Path) -> io::Result<BTreeSet<PathBuf>> {
         let disks = self.nvme.disks_of(volume)?;
         let disks: Vec<_> = disks.iter().map(|disk| disk.device).collect();
@@ -128,6 +136,10 @@ impl Machine for ThisNode {
 
     fn staged_disk(&self, volume: VolumeId, mount: Option<&MountEntry>) -> io::Result<StagedDisk> {
         self.nvme.staged_disk(volume, mount, &self.records)
+    }
+
+    fn staging_path(&self, volume: VolumeId) -> Option<PathBuf> {
+        Some(self.records.staged_volume(volume)?.staging)
     }
 
     fn connections_of(&self, volume: VolumeId) -> io::Result<Vec<Connection>> {
@@ -149,9 +161,7 @@ impl Machine for ThisNode {
     }
 
     async fn find_disk(&self, export: &ExportName) -> Result<Disk, FindDiskError> {
-        self.nvme
-            .find_disk(export, export.volume, limit::FIND_DISK)
-            .await
+        self.nvme.find_disk(export, limit::FIND_DISK).await
     }
 
     async fn tune(&self, disk: &Disk) -> io::Result<TunedDisk> {
@@ -206,7 +216,9 @@ impl Machine for ThisNode {
                 format!("cannot create {}", target.display()),
             )(error)),
             Ok(()) | Err(_) => {
-                mounts::place_private_clone(staging, target, read_only)?;
+                let mount = mounts::place_private_clone(staging, target, read_only)?;
+                // If the directory was written back before, that was about another disk.
+                filesystem::forget_sync(&mount.mount_point);
                 Ok(())
             }
         }

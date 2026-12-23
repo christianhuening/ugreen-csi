@@ -69,6 +69,21 @@ def call_controller_in_background(method: str, request: dict) -> CallInBackgroun
     return CallInBackground(client, f"Controller/{method}", request, socket=CONTROLLER_SOCKET)
 
 
+def repeat_while_down(call: Callable[[], object]) -> None:
+    """Makes a call to a node again and again until it succeeds, as Kubernetes does while the node has no connection to the
+    NAS. Every other error is a failure of the test."""
+    deadline = time.monotonic() + RECONNECT.total_seconds()
+    while True:
+        try:
+            call()
+            return
+        except CsiError as error:
+            t.assertEqual(error.code, "Unavailable", error.message)
+            t.assertIn("the connection to the NAS is down", error.message)
+            t.assertLess(time.monotonic(), deadline, error.message)
+            time.sleep(0.1)
+
+
 CAPABILITY = {"mount": {"fs_type": "ext4"}, "access_mode": {"mode": "SINGLE_NODE_MULTI_WRITER"}}
 
 
@@ -149,9 +164,23 @@ class PodVolume(Volume):
     def unstage_in_background(self) -> CallInBackground:
         return CallInBackground(self.node, "Node/NodeUnstageVolume", self.unstage_request())
 
+    def unpublish_in_background(self, name: str, seconds: float = 120) -> CallInBackground:
+        request = {"volume_id": self.volume_id, "target_path": self.pod(name)}
+        return CallInBackground(self.node, "Node/NodeUnpublishVolume", request, seconds)
+
     def expect_kept(self, reason: str) -> None:
         """The node does not give the volume up. It says why, and what a person can do."""
-        message = expect_error("Unavailable", self.unstage)
+        self.expect_refused(self.unstage, reason)
+
+    def expect_kept_by_pod(self, name: str, reason: str) -> None:
+        """Not even the pod can go. As long as its directory has the volume, Kubernetes does not forget it."""
+        layers = self.layers(self.pod(name))
+        t.assertGreater(layers, 0)
+        self.expect_refused(lambda: self.unpublish(self.pod(name)), reason)
+        t.assertEqual(self.layers(self.pod(name)), layers)
+
+    def expect_refused(self, call: Callable[[], object], reason: str) -> None:
+        message = expect_error("Unavailable", call)
         t.assertIn(reason, message)
         t.assertIn(f"ugreen-csi node abandon {self.volume_id}", message)
         t.assertEqual(self.connections(), [self.context["subsystemNqn"]])

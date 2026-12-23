@@ -39,7 +39,7 @@ in
     STEPS = {
         "stage": ["connect", "find-disk", "tune", "check", "record", "mount", "grow", "answer"],
         "publish": ["show-in-pod", "answer"],
-        "unpublish": ["unpublish"],
+        "unpublish": ["write-back", "unpublish"],
         "unstage": ["write-back", "unmount", "ask-for-use", "delete-connection", "forget"],
     }
 
@@ -116,8 +116,9 @@ in
 
 
     def leave_node() -> None:
-        volume.unpublish(volume.pod("pod"))
-        volume.unstage()
+        # Also after a detach, when the node first tries to connect again.
+        repeat_while_down(lambda: volume.unpublish(volume.pod("pod")))
+        repeat_while_down(volume.unstage)
         volume.expect_gone()
 
 

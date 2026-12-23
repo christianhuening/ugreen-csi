@@ -90,17 +90,31 @@ pub async fn check(disk: TunedDisk) -> Result<CheckResult, CheckError> {
     let path = disk.disk.path();
     let arguments = [OsStr::new("-p"), path.as_os_str()];
     let output = process::run("e2fsck", &arguments, Limit::None).await?;
+    result_of(disk, &output)
+}
+
+/// What the end of `e2fsck` means.
+fn result_of(disk: TunedDisk, output: &Output) -> Result<CheckResult, CheckError> {
     match output.status.code() {
-        // No errors, or all of them corrected.
-        Some(0 | 1) => Ok(CheckResult::Checked(CheckedDisk::not_mounted(disk))),
+        Some(0) => Ok(CheckResult::Checked(CheckedDisk::not_mounted(disk))),
+        // All errors are corrected. That can have cost a file.
+        Some(1) => {
+            tracing::warn!(
+                volume = %disk.disk.export.volume,
+                disk = disk.disk.name,
+                "the check has repaired errors in the file system: {}",
+                report_of(output).replace('\n', "; ")
+            );
+            Ok(CheckResult::Checked(CheckedDisk::not_mounted(disk)))
+        }
         // The rest is a sum. 4 stands for errors that are left.
-        Some(code) if code & 4 != 0 => Ok(CheckResult::Damaged(report_of(&output))),
+        Some(code) if code & 4 != 0 => Ok(CheckResult::Damaged(report_of(output))),
         // 2 asks for a restart of the machine; the manual does not say that it is harmless for a disk that is not
         // mounted, and by e2fsck's source it is only used for the machine's own root disk. So it is as unexpected
         // here as a check that broke off (8).
         Some(_) | None => Err(CheckError::Unfinished {
-            path,
-            report: report_of(&output),
+            path: disk.disk.path(),
+            report: report_of(output),
         }),
     }
 }
@@ -444,7 +458,13 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
+    use uuid::Uuid;
+
     use super::*;
+    use crate::names::VolumeId;
+    use crate::node::DeviceNumber;
+    use crate::node::fake_machine::attachment;
+    use crate::test_log;
 
     const MIB: u64 = 1024 * 1024;
 
@@ -520,6 +540,42 @@ mod tests {
             ..output
         };
         assert_eq!(report_of(&short), "clean (exit status: 4)");
+    }
+
+    /// `e2fsck -p` can also remove a damaged file, and nobody else would ever hear of it.
+    #[test]
+    fn log_tells_what_a_check_has_repaired() {
+        test_log::start();
+        for (code, expected_lines) in [(0, 0), (1, 1)] {
+            let volume = VolumeId(Uuid::new_v4());
+            let mut export = attachment(1).export;
+            export.volume = volume;
+            let disk = TunedDisk {
+                disk: Disk {
+                    name: "nvme0n1".to_string(),
+                    device: DeviceNumber {
+                        major: 259,
+                        minor: 0,
+                    },
+                    export,
+                },
+                handle: File::open("/dev/null").unwrap(),
+            };
+            let output = Output {
+                status: ExitStatus::from_raw(code << 8),
+                stdout: b"Entry 'file' has an unused inode.  CLEARED.\n11/64 files\n".to_vec(),
+                stderr: Vec::new(),
+            };
+            let result = result_of(disk, &output).unwrap();
+            assert!(matches!(result, CheckResult::Checked(_)), "{result:?}");
+            let lines = test_log::lines_with(&volume.to_string());
+            assert_eq!(lines.len(), expected_lines, "{lines:?}");
+            for line in lines {
+                for part in ["WARN", "has repaired errors", "Entry 'file'", "11/64 files"] {
+                    assert!(line.contains(part), "{line}");
+                }
+            }
+        }
     }
 
     fn mode_of(path: &Path) -> u32 {

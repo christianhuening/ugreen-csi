@@ -58,7 +58,7 @@ in
         wait_for_flushed_files(old, "hanging", 30)
         spot = find_spot_behind(secondClient, pressure, data_file(hanging_id))
         let_writes_hang(spot)
-        secondClient.succeed("sleep 1")
+        wait_for_hanging_write()
         detaching = call_controller_in_background("ControllerUnpublishVolume", old.detach_request())
         nas.wait_until_succeeds("ugreen-csi agent volumes | grep 'NOT FENCED: detaching from secondclient'", timeout=SOON)
         attaching = call_controller_in_background("ControllerPublishVolume", new.attach_request())

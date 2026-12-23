@@ -50,14 +50,19 @@ in
         )
 
 
-    def expect_kept(volume: PodVolume) -> None:
+    def expect_kept(volume: PodVolume, *pods: str) -> None:
+        """Neither these pods nor the volume can leave the node."""
+        for name in pods:
+            volume.expect_kept_by_pod(name, "could not be stored and is lost")
         volume.expect_kept("could not be stored and is lost")
         t.assertEqual(volume.layers(volume.staging), 1)
 
 
-    def abandon(volume: PodVolume) -> None:
+    def abandon(volume: PodVolume, *pods: str) -> None:
         command = f"ugreen-csi node abandon {volume.volume_id} --state-directory /var/lib/plugin"
         client.succeed(f"{command} --confirm {volume.volume_id}")
+        for name in pods:
+            volume.unpublish(volume.pod(name))
         volume.unstage()
         volume.expect_gone()
         volume.detach()
@@ -72,25 +77,23 @@ in
         volume.mount("pod")
         spot = break_disk_under(volume)
         change_large_file(volume)
-        volume.unpublish(volume.pod("pod"))
         for _ in range(3):
-            expect_kept(volume)
+            expect_kept(volume, "pod")
         kill_plugin(client)
-        expect_kept(volume)
+        expect_kept(volume, "pod")
 
     with subtest("also not when the disk works again and another pod uses the volume"):
         heal_disk(spot)
         volume.mount("next")
         volume.write("next", "file", "written later")
-        expect_kept(volume)
+        expect_kept(volume, "next", "pod")
         # Mounting the same file system once more changes nothing about it.
         client.succeed(f"umount {volume.staging}")
         volume.show("next")
-        volume.unpublish(volume.pod("next"))
-        expect_kept(volume)
+        expect_kept(volume, "next", "pod")
 
     with subtest("after a person has given the lost write up, the volume works again"):
-        abandon(volume)
+        abandon(volume, "next", "pod")
         volume.mount("next")
         t.assertEqual(volume.read("next", "file"), "written later")
         volume.release("next")
@@ -99,10 +102,14 @@ in
     with subtest("a write that is lost after the call has given up is not forgotten, although the plugin ends"):
         volume.mount("pod")
         spot = break_disk_under(volume)
+        # Otherwise the node could notice before the call that the NAS is away, and not even begin to write back.
+        start_waiting_plugin(client, "write-back")
+        unpublishing = volume.unpublish_in_background("pod")
+        wait_until_step(client, "write-back")
         nas.block()
         change_large_file(volume)
-        volume.unpublish(volume.pod("pod"))
-        volume.expect_kept("not everything has reached the NAS yet")
+        let_plugin_go_on(client)
+        volume.expect_refused(unpublishing.answer, "has not finished in time and is still running")
         # As when a new version is installed. In Kubernetes, the plugin has more time to end than in the other tests.
         client.succeed(
             "mkdir --parents /run/systemd/system/node-plugin.service.d",
@@ -116,13 +123,14 @@ in
         client.succeed("systemctl start node-plugin")
         client.wait_until_succeeds(f"test -S {CSI_SOCKET}", timeout=SOON)
         for _ in range(2):
-            expect_kept(volume)
+            expect_kept(volume, "pod")
 
     with subtest("when the disk is gone, nobody has to give the lost write up, but the log still tells of it"):
         heal_disk(spot)
         client.succeed("echo 1 | tee /sys/class/nvme/nvme*/reconnect_delay")
         nas.succeed(f"ugreen-csi agent detach {volume.volume_id}")
         client.wait_until_fails("grep . /sys/class/nvme/nvme*/subsysnqn", timeout=SOON)
+        volume.unpublish(volume.pod("pod"))
         volume.unstage()
         volume.expect_gone()
         [warning] = [line for line in plugin_log(client).splitlines() if "had been lost before" in line]

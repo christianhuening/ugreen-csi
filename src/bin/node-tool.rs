@@ -63,9 +63,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         ["find", export, seconds] => {
             let export: ExportName = export.parse()?;
-            let disk = host
-                .find_disk(&export, export.volume, wait(seconds)?)
-                .await?;
+            let disk = host.find_disk(&export, wait(seconds)?).await?;
             println!("{}", disk.name);
         }
         ["disk-use", export, name, device, seconds] => {
@@ -144,8 +142,6 @@ fn wait(seconds: &str) -> Result<Duration, Box<dyn Error>> {
 
 async fn find_and_tune(host: &NvmeHost, export: &str) -> Result<TunedDisk, Box<dyn Error>> {
     let export: ExportName = export.parse()?;
-    let disk = host
-        .find_disk(&export, export.volume, Duration::from_secs(10))
-        .await?;
+    let disk = host.find_disk(&export, Duration::from_secs(10)).await?;
     Ok(host.tune(&disk).await?)
 }

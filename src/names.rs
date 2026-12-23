@@ -175,10 +175,16 @@ pub struct HostIdentity {
 
 /// Derived from the node's name, so that it survives reboots and needs no file on the node.
 pub fn host_identity(instance: InstanceId, node_name: &str) -> HostIdentity {
-    let id = derive_id(instance, "node", node_name);
-    HostIdentity {
-        nqn: format!("nqn.2014-08.org.nvmexpress:uuid:{id}"),
-        id,
+    HostIdentity::with_id(derive_id(instance, "node", node_name))
+}
+
+impl HostIdentity {
+    /// The name always follows from the ID.
+    pub fn with_id(id: Uuid) -> Self {
+        Self {
+            nqn: format!("nqn.2014-08.org.nvmexpress:uuid:{id}"),
+            id,
+        }
     }
 }
 

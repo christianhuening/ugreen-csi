@@ -147,17 +147,10 @@ pub fn parse_storage_address(text: &str) -> Result<IpAddr, String> {
     let address: IpAddr = text
         .parse()
         .map_err(|_reason| format!("{text:?} is not an IP address"))?;
-    if let Some(ipv4_address) = nft::ipv4_written_as_ipv6(address) {
-        return Err(format!(
-            "{text:?} is an IPv4 address written as IPv6. Write the plain IPv4 address {ipv4_address}"
-        ));
+    match nft::problem_of_storage_address(address) {
+        Some(problem) => Err(format!("{text:?} {problem}")),
+        None => Ok(address),
     }
-    if address.is_unspecified() || address.is_multicast() {
-        return Err(format!(
-            "{text:?} cannot be the address of one machine. Write the fixed IP address of the NAS"
-        ));
-    }
-    Ok(address)
 }
 
 #[cfg(test)]

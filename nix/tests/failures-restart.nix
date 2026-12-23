@@ -112,7 +112,10 @@ in
         volume.mount("one")
         t.assertEqual(volume.read("one", "file"), "from pod three")
         restart_nas(nas.crash)
-        volume.release("one")
+        # Until the NAS refuses the old connection, the node cannot know that its disk is gone.
+        repeat_while_down(lambda: volume.unpublish(volume.pod("one")))
+        repeat_while_down(volume.unstage)
+        volume.detach()
         volume.expect_gone()
         volume.mount("one")
         t.assertEqual(volume.read("one", "file"), "from pod three")

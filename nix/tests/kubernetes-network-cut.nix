@@ -83,7 +83,9 @@ in
             t.assertEqual(attachments(), attached)
             t.assertNotIn("ControllerUnpublishVolume", controller_log())
             t.assertRegex(controller_log(), "ListVolumes failed .*code=Unavailable")
-            t.assertRegex(node_plugin_log(), "NodeUnstageVolume failed .*code=Unavailable")
+            # Its last line has not reached the NAS yet.
+            t.assertIn("deletionTimestamp", get("pod/leaving")["metadata"])
+            t.assertRegex(node_plugin_log(), "NodeUnpublishVolume failed .*code=Unavailable")
 
         with subtest("the database goes on in the same container"):
             nas.unblock()
