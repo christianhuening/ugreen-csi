@@ -10,7 +10,7 @@ use thiserror::Error;
 use super::files;
 use crate::names::{ExportName, HostIdentity};
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub use fake::{FakeFencer, FakeTarget, Interruption, WriteBackFailure};
 
 /// One volume for one node, for one attachment.
@@ -216,7 +216,7 @@ fn not_written_back(file: &Path, source: io::Error) -> TargetError {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 mod fake {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

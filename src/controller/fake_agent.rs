@@ -177,7 +177,7 @@ impl Agent for FakeAgent {
         &self,
         _request: Request<GetInfoRequest>,
     ) -> Result<Response<GetInfoResponse>, Status> {
-        Err(Status::unimplemented("the controller does not need it"))
+        Err(Status::unimplemented("the controller never calls this"))
     }
 
     async fn create_volume(

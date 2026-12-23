@@ -9,6 +9,7 @@ Unofficial project. Not affiliated with UGREEN.
 **Is something wrong?**
 
 - [A pod does not come back](#when-a-pod-does-not-come-back), for example after a restart of the NAS
+- [A pod does not end](#when-a-pod-does-not-end), or `kubectl drain` does not
 - [A node is dead](#when-a-node-is-dead)
 - `agent volumes` shows [`NOT FENCED`](#not-fenced), [`LOCKED`](#locked-the-nas-could-not-write-to-its-disks) or
   [`UNUSABLE`](#from-the-other-commands-on-the-nas)
@@ -120,7 +121,8 @@ planned it:
   restarted meanwhile**, the files are safe. If the NAS has restarted, copy them again, also if you saw no error:
   `sync` does not report one.
 
-If only the network was away and the NAS went on running, [nothing is lost](#when-the-network-was-cut).
+If only the network was away and the NAS went on running, [normally nothing is
+lost](#when-the-network-was-cut).
 
 ### A planned restart
 
@@ -132,8 +134,8 @@ wait for the disk before they confirm a change. For a program in a StatefulSet:
 kubectl --namespace postgres scale statefulset/postgres --replicas=0
 ```
 
-When `agent volumes` shows the volume as `detached`, everything has reached the NAS, and you can restart it.
-When `agent status` shows no error any more, start the program again:
+When the pod is gone and `agent volumes` shows exactly `detached`, with nothing behind it, everything has reached
+the NAS, and you can restart it. When `agent status` shows no error any more, start the program again:
 
 ```
 kubectl --namespace postgres scale statefulset/postgres --replicas=1
@@ -186,7 +188,11 @@ after the volume is attached again. Its successor sees the new disk.
    the rest of the line [here](#from-the-other-commands-on-the-nas).
 3. **Wait** until NAS and agent have run for ten minutes. Then look at the end of `kubectl describe pod` for a
    message, and look it up [here](#when-a-pod-does-not-start-or-end).
-4. **Scale the program to zero:**
+4. **Restart the agent's container** if the pod gets `Input/output error` from the volume, but `agent volumes`
+   shows it as attached, and no volume at all as [`NOT FENCED`](#not-fenced):
+   `sudo docker restart ugreen-csi-agent`. The agent then compares its records with the kernel. If the volume is not
+   really attached any more, Kubernetes attaches it again.
+5. **Scale the program to zero:**
 
    ```
    kubectl --namespace postgres scale statefulset/postgres --replicas=0
@@ -199,13 +205,38 @@ after the volume is attached again. Its successor sees the new disk.
    kubectl --namespace postgres scale statefulset/postgres --replicas=1
    ```
 
-5. **If the line is still there after five minutes,** something keeps Kubernetes from detaching the volume. The
-   reason is at the end of `kubectl describe volumeattachment`, at the end of `kubectl describe pod`, or in [the
-   log of the node plugin](#when-a-node-pod-is-not-ready) on this node. Look it up in [the
-   messages](#when-a-pod-does-not-start-or-end). Do not delete the pod or the line by force before that.
+6. **If the line is still there after five minutes,** something keeps Kubernetes from detaching the volume. If the
+   pod is still there too, see [the next section](#when-a-pod-does-not-end). Otherwise the reason is at the end of
+   `kubectl describe volumeattachment`, or in the log of the node plugin as described there. Do not delete the pod
+   or the line by force before that.
 
 Deleting only the pod is often not enough: the new pod usually arrives before Kubernetes has detached the
 volume, and gets the data of the old connection.
+
+### When a pod does not end
+
+**A pod with a volume goes only when everything that it has written is on the NAS.** Until then
+`kubectl delete pod` and `kubectl drain` wait, and `kubectl get pods` shows the pod as `Terminating`, `Completed`
+or `Error`.
+
+Kubernetes does not show the reason. It is only in the log of the node plugin on the node of the pod. Find the node
+and its plugin with the first two commands, and put the plugin's name into the third:
+
+```
+kubectl --namespace postgres get pods --output wide
+kubectl --namespace ugreen-csi get pods --output wide
+kubectl --namespace ugreen-csi logs ugreen-csi-node-abcde --container driver --since 10m | grep failed
+```
+
+Look for the last line with `NodeUnpublishVolume` and the ID of the volume, or with `NodeUnstageVolume` if the pod is
+gone already. The first one can take a minute. The reason is behind `reason=`:
+
+- `not everything has reached the NAS yet`: the NAS or the network is away. Wait. When it is back, the pod goes by
+  itself within some minutes. If the NAS has restarted, something [can be missing](#what-can-get-lost).
+- `the file system has stopped after an error`, or `something that was written to this volume could not be stored
+  and is lost`: waiting does not help. The pod stays until you run [`node
+  abandon`](#node-abandon-give-up-what-is-not-written).
+- Look up everything else in [the messages](#when-a-pod-does-not-start-or-end).
 
 ### Cut the node off on the NAS
 
@@ -227,9 +258,10 @@ minute.
 
 ### When the network was cut
 
-If only the network between NAS and nodes was away, the nodes reconnect by themselves, and nothing was lost.
-After more than six to seven minutes, Kubernetes may restart the database, because its liveness probe waited too
-long.
+If only the network between NAS and nodes was away, the nodes reconnect by themselves and write what has waited.
+Nothing is lost, unless a node was switched off meanwhile or Kubernetes has [detached a volume by
+force](#when-kubernetes-detaches-by-force). After more than six to seven minutes, Kubernetes may restart the
+database, because its liveness probe waited too long.
 
 ## When a node is dead
 
@@ -252,14 +284,29 @@ writes.
    ```
 
 It also works to delete the pod with `kubectl delete pod NAME --force`. Kubernetes then waits about six minutes
-before it detaches the volume.
+before it detaches the volume. If you have [forbidden to detach by force](#when-kubernetes-detaches-by-force), it
+never does, and only the mark helps.
 
-In both cases the agent cuts the node off before another one gets the volume. So a node that was only cut off
+**Set the mark before you delete a dead node from the cluster.** A deleted node cannot get it any more. If you have
+forbidden to detach by force, its volumes then stay attached, also after a restart of k3s. In that case look for the
+lines with this node in `kubectl get volumeattachments`, and run `kubectl delete volumeattachment NAME` for each.
+
+In all of these cases the agent cuts the node off before another one gets the volume. So a node that was only cut off
 from the network cannot damage anything. When it comes back, its old connection is refused, and what it had not
 written is lost.
 
 **Never run two machines with the same node name.** For the agent they are one node, and both could write to a
 volume. Switch a machine off before another one gets its name.
+
+### When Kubernetes detaches by force
+
+This driver never gives up what is not written yet, but Kubernetes does in one case: a pod has [waited for the
+NAS](#when-a-pod-does-not-end) for more than six minutes, and its node is `NotReady`. Kubernetes then detaches the
+volume, also if the node still runs. What had not reached the NAS is lost.
+
+**We recommend to [forbid that](installation.md#forbid-kubernetes-to-detach-by-force).** It has a price: the volumes
+of a dead node then always wait until you set the mark `out-of-service` from above. That holds for the volumes of
+other drivers too.
 
 ## When the NAS has trouble
 
@@ -288,7 +335,8 @@ writes are safe, but some may be missing. The agent therefore gives the volume t
 1. Look at the disks and at the storage pool in UGOS. As long as a disk is failing, the next writes are at risk
    too.
 2. If you have a good backup, restore it to a new volume. That is the safe way.
-3. Otherwise unlock the volume:
+3. Otherwise unlock the volume. If `agent volumes` still shows it as `attached to` a node, scale its program to zero
+   first, and wait for `detached`:
 
    ```
    sudo docker exec ugreen-csi-agent ugreen-csi agent accept-write-loss c49f7492-b056-5a64-bf87-0008eb674168
@@ -342,7 +390,8 @@ Nobody has tested this repair on a NAS:
    sudo tune2fs -j /volume1/ugreen-csi/volumes/c49f7492-b056-5a64-bf87-0008eb674168/data.img
    ```
 
-   You should see `Creating journal inode: done`, or that the file system already has one.
+   You should see `Creating journal inode: done`, or that the file system already has one. If the NAS does not know
+   the command, copy `data.img` to a Linux computer, run it there, and copy the file back.
 5. Start the program again and check its data.
 
 ### A volume whose record is damaged
@@ -355,8 +404,11 @@ restarts.
 If the message says `has format version`, use the newer version of the driver again. Otherwise put the data into
 a new volume. Nobody has tried these steps as a whole:
 
-1. Scale the program to zero, and wait until its pod is gone. The line in `kubectl get volumeattachments` stays,
-   because the agent cannot detach the volume.
+1. Scale the program to zero, and wait until its pod is gone. Do not delete it by force: it goes when everything
+   that it has written is on the NAS. Then repeat `kubectl describe volumeattachment NAME` until it shows a
+   `Detach Error` with `cannot use the volume's record`. Only that says that the node has let go of the volume, an
+   `Attach Error` does not. The line in `kubectl get volumeattachments` stays, because the agent cannot detach the
+   volume.
 2. Take the directory of the volume away from the agent, on the NAS:
 
    ```
@@ -389,17 +441,20 @@ the copy in the place of the damaged file and restart the agent's container. An 
 ## node abandon: give up what is not written
 
 The driver **never** gives a volume up by itself while something is not written yet, however long that takes.
-Only a person may decide that unwritten data is lost. This command is for that decision.
+Only a person may decide that unwritten data is lost. This command is for that decision. Kubernetes itself can
+break this rule [in one case](#when-kubernetes-detaches-by-force), which you can forbid.
 
-**You need it** if Kubernetes cannot take a volume off a node, for example because a pod stays in `Terminating`,
-and
+**You need it** if [a pod does not end](#when-a-pod-does-not-end) or Kubernetes cannot take a volume off a node, and
 
 - the NAS will never come back, or
-- the message at the end of `kubectl describe pod` or in the log of the node plugin names this command.
+- the log of the node plugin says `the file system has stopped after an error` or `something that was written to
+  this volume could not be stored and is lost`. Other messages name this command too, but only for the case that
+  the NAS never comes back.
 
 **You do not need it** if the NAS is only switched off or restarts, or if the network is broken. Wait: the
-volume comes back by itself. If only the network was broken, nothing is lost then. After a restart of the NAS,
-some of it [can be missing](#what-can-get-lost), but you do not lose more than with this command.
+volume comes back by itself. If only the network was broken, [normally nothing is
+lost](#when-the-network-was-cut). After a restart of the NAS, some of it [can be missing](#what-can-get-lost), but
+you do not lose more than with this command.
 
 **What you accept:** everything that programs on this node have written to the volume, and that has not reached
 the NAS yet, is lost for good. That can include things that were written long ago. PostgreSQL confirms a change
@@ -421,8 +476,8 @@ kubectl --namespace ugreen-csi exec --stdin --tty ugreen-csi-node-abcde --contai
 
 It shows the connections and mounts of the volume on this node, and asks for the volume's ID once more. Until
 you have typed it, nothing changes. Afterwards you should see `Done. What had not reached the NAS is lost.` You
-can repeat the command, also after it was interrupted. Then delete the pods that it has named, or wait until
-Kubernetes gives them the volume again.
+can repeat the command, also after it was interrupted. A pod that was waiting to end goes by itself now. Delete the
+other pods that the command has named, or wait until Kubernetes gives them the volume again.
 
 **If the container cannot be used,** for example because it hangs in `Terminating` itself while the NAS is away,
 restart the node, or switch it off and on if it does not shut down. That has the same effect: what had not
@@ -497,6 +552,25 @@ whole. One agent serves only one cluster: **the old one has to be off, or its ch
    program.
 
 **Two PersistentVolumes with the same `volumeHandle` are dangerous.** Never create a second one.
+
+### A PersistentVolume that is marked for deletion
+
+Somebody has run `kubectl delete persistentvolume` for a volume in use. Everything goes on at first, but after the
+next restart of the NAS Kubernetes does not attach the volume any more. The mark cannot be taken back. Nobody has
+tried these steps:
+
+1. **Look at `RECLAIM POLICY`** in `kubectl get persistentvolume`. If it says `Delete`, the next steps would delete
+   the data for good. Change it first, with the name of your PersistentVolume:
+
+   ```
+   kubectl patch persistentvolume pvc-0f0e0d0c-1111-2222-3333-444455556666 \
+     --patch '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+   ```
+
+2. Write down the ID and the size of the volume from `agent volumes`.
+3. Scale the program to zero, and wait until the line in `kubectl get volumeattachments` is gone.
+4. Delete the claim, and wait until the PersistentVolume is gone too.
+5. Create both again as in steps 4 and 5 [above](#use-the-volumes-in-a-new-cluster), and start the program.
 
 ## Make a volume larger
 
@@ -649,14 +723,28 @@ zero before that.
 
 ### Kubernetes and the nodes
 
-The driver needs Kubernetes 1.37 or newer. Before you restart a node, move its pods away. With their pods, the
-volumes move too:
+The driver needs Kubernetes 1.37 or newer. You can restart or update k3s or the kubelet while the pods run. Only if [a
+pod does not end](#when-a-pod-does-not-end), wait for it first, because Kubernetes may otherwise [detach its volume by
+force](#when-kubernetes-detaches-by-force). Before you restart the node itself, move its pods away:
 
 ```
 kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data
+kubectl get volumeattachments
 ```
 
-After its restart: `kubectl uncordon node-1`. If the node got a new kernel, look whether its plugin is ready
+The first command waits until everything that the pods have written is on the NAS. If it does not end, see [When a
+pod does not end](#when-a-pod-does-not-end). **Repeat the second one until no line shows this node with
+`ugreen-csi.huenix.de`, and only then restart the node.** Otherwise it can hang while it shuts down, and what is not
+written yet is lost. If a line stays, look into the [log of the node plugin](#when-a-pod-does-not-end) on this node.
+Pods of a DaemonSet are not moved away: if one has a volume of this driver, stop it yourself.
+
+If the driver's controller ran on this node, the lines stay until it runs on another one, which can take some minutes.
+If no other node can run it, they stay for good. Then look into the log of the node plugin, with
+`grep NodeUnstageVolume` instead of `grep failed`, and with a time after `--since` that reaches back to before the
+drain, such as `2h`. It is enough that the last line of each volume that `agent volumes` shows as attached to this node
+says `NodeUnstageVolume succeeded`.
+
+After the restart: `kubectl uncordon node-1`. If the node got a new kernel, look whether its plugin is ready
 again (`3/3`). A new kernel can lack [what the driver needs](installation.md#3-prepare-the-nodes).
 
 ## Limits
@@ -709,12 +797,14 @@ The rules for the settings are the same as [for a changed `agent.toml`](#when-th
 ### When the agent does not start
 
 Seen in `sudo docker logs --tail 50 ugreen-csi-agent`. Docker starts the container again and again, so the
-message repeats until its cause is gone.
+message repeats until its cause is gone. **Correct it soon:** volumes in use keep working, but meanwhile nobody
+[watches the firewall table](security.md#1-the-firewall-table-on-the-nas) that protects them. If the NAS has the
+command `nft`, `sudo nft list table inet ugreen_csi_agent` shows whether the table is still there.
 
 | Message | Cause | What to do |
 |---|---|---|
 | there is no marker in … yet, waiting for the NAS volume | The volume of the NAS is not mounted yet, or the directory was never prepared | Wait a minute after a restart of the NAS |
-| … is missing. Is the NAS volume mounted, and has `agent init` run? | As above, but the agent has given up waiting (exit code 3) | Compare the directory in the Compose file with the one of `agent init` |
+| … is missing. Is the NAS volume mounted? Only if this directory was never prepared, run `agent init` | As above, but the agent has given up waiting (exit code 3) | If the agent has worked before, **do not run `agent init` again.** `findmnt --mountpoint /volume1` shows nothing if the NAS volume is not mounted. Then look at the storage pool in UGOS. If it is mounted, compare the directory in the Compose file with the one of `agent init` |
 | another `agent run` or `agent init` is working in …, and only one may. Stop it first | A second agent for the same directory (exit code 4) | Keep only one container |
 | … belongs to the user with the ID …, who could replace the settings and keys of the agent in it | The directory or its `tls` has the wrong owner | Run the `chown` command that the message ends with |
 | everybody who may write to … could replace the settings and keys of the agent in it | The directory or its `tls` can be changed by others | Run the `chmod` command that the message ends with |
@@ -784,6 +874,7 @@ The same checks run when the agent starts. In its log the lines begin with `chec
 | there is no such volume | The same | The same |
 | the volume ID was not repeated, so nothing was deleted | You have typed something else, or `--interactive` is missing behind `docker exec` | Repeat the command |
 | the volume belongs to node … and has to be detached first | `agent delete` for a volume that is in use, or that a pod will use again after the restart of the NAS | If nobody needs it, scale the program to zero. Only if the volume belongs to no cluster any more: `agent detach` |
+| The same, after `agent accept-write-loss` | The volume is still attached | Scale the program to zero, wait for `detached`, and repeat the command. See [LOCKED](#locked-the-nas-could-not-write-to-its-disks) |
 | an earlier operation on the volume has not finished yet | The agent still works on the volume | Repeat the command after a minute. If it stays, see [Not fenced](#not-fenced) |
 | the volume is not fenced: a disk of the NAS does not answer, and the node may still write | See [Not fenced](#not-fenced) | Look at the disks in UGOS |
 | the NAS reported an error when it wrote volume … to its disks, so the last writes may be lost | See [LOCKED](#locked-the-nas-could-not-write-to-its-disks) | Decide between a backup and `agent accept-write-loss` |
@@ -821,7 +912,6 @@ it goes on when the cause is gone.
 | a volume cannot have … bytes | The same | The same |
 | the volume would have … bytes, which does not fit the request (required: …, limit: …; 0 means none) | The claim has a limit that is below the next full MiB | Use sizes in full MiB |
 | a size cannot be negative | A wrong size in the claim | Correct it |
-| the volume has … bytes and cannot shrink to … | Volumes never shrink | Keep the size, or copy the data to a new volume |
 | unknown StorageClass parameter …: this driver has no parameters | Your own StorageClass has `parameters` | Remove them |
 | VolumeAttributesClass parameters are not supported | The claim names a VolumeAttributesClass | Remove it |
 | raw block volumes are not supported: use volumeMode Filesystem | `volumeMode: Block` | Use `Filesystem` |
@@ -836,12 +926,17 @@ it goes on when the cause is gone.
 
 ### When a pod does not start or end
 
-Seen at the end of `kubectl describe pod NAME`, or in `kubectl describe volumeattachment`. Kubernetes repeats
-these requests too.
+If a pod does not start, the message is at the end of `kubectl describe pod NAME`, or in
+`kubectl describe volumeattachment`. If a pod does not end, it is only in [the log of the node
+plugin](#when-a-pod-does-not-end) on that node, behind `reason=`. If a volume does not leave its node, it is in one of
+the last two. Kubernetes repeats these requests too.
 
 | Message | Cause | What to do |
 |---|---|---|
-| the volume is attached to node … | Another node still has the volume, for example because the old pod has not ended | Wait until it has. If that node is dead, see [When a node is dead](#when-a-node-is-dead) |
+| Multi-Attach error for volume … | This comes from Kubernetes: another node still has the volume | If that node is dead, see [When a node is dead](#when-a-node-is-dead). If it lives, see [When a pod does not end](#when-a-pod-does-not-end) |
+| the volume is attached to node … | The same. Or the agent still has a note from an old cluster | The same. But waiting does not help if `kubectl get volumeattachments` shows no line for this volume with the node that the message names. The line with the new node and `false` does not count. Make sure that nothing on the named node uses the volume any more, or that the node is off. Then [cut it off on the NAS](#cut-the-node-off-on-the-nas) |
+| PersistentVolume … is marked for deletion | Somebody has deleted the PersistentVolume while it was in use | See [A PersistentVolume that is marked for deletion](#a-persistentvolume-that-is-marked-for-deletion) |
+| CSINode … does not contain driver ugreen-csi.huenix.de | The node plugin does not run on this node. Normal for a moment after its start | If it stays, see [When a node pod is not ready](#when-a-node-pod-is-not-ready) |
 | the agent attaches no volumes at the moment: … | `it is just starting`, `the firewall table is not in place`, or it cannot be read | Wait a minute. If it stays, run `agent status` on the NAS |
 | the fence could not run: … or the fence has failed: … | The agent could not cut the old node off. It tries again with every request, and no other node gets the volume before it has worked | Read the rest. If it stays, restart the NAS, which ends all connections |
 | the volume is not fenced: … | See [Not fenced](#not-fenced) | Look at the disks in UGOS |
@@ -864,7 +959,7 @@ these requests too.
 | the check of … did not work: … | `e2fsck` could not do its work, for example because the connection broke | Wait. If it stays, read the rest |
 | the disk has no ext4 file system. The NAS formats every volume when it creates it, so its content is damaged or was replaced | The start of the volume is overwritten or damaged | Restore a backup to a new volume. The driver never formats a disk again |
 | the file system has stopped after an error. It can still be read, but nothing reaches the NAS any more | ext4 on the node has found an error, or a write has failed | Copy what you still need. Then scale the program to zero and run [`node abandon`](#node-abandon-give-up-what-is-not-written). The next start checks and repairs the file system |
-| not everything has reached the NAS yet: … | Kubernetes wants to take the volume off the node while the NAS is away | Wait for the NAS. If it does not restart, everything arrives then. Only if it never comes back: [`node abandon`](#node-abandon-give-up-what-is-not-written) |
+| not everything has reached the NAS yet: … | A pod has ended while the NAS or the network is away, and [waits](#when-a-pod-does-not-end) | Wait for the NAS. If it does not restart, everything arrives then. Only if it never comes back: [`node abandon`](#node-abandon-give-up-what-is-not-written) |
 | something that was written to this volume could not be stored and is lost: … | The NAS has refused a write. Waiting does not bring it back | Look at the disks in UGOS. Then run [`node abandon`](#node-abandon-give-up-what-is-not-written), and check the data. After a restart of the NAS, the volume comes back without this command, and only a warning in the node plugin's log still tells of the loss |
 | something on this node still has the volume mounted, for example a monitoring pod, or an earlier unmount is still waiting for the NAS: … | A program outside of the pod holds the file system, or the NAS does not answer | If the NAS is away, wait for it. Otherwise end the program. It is often a pod that has the whole disk of the node mounted |
 | the mount option … is not supported, only … | A mount option of the PersistentVolume or the StorageClass | See [Limits](#limits) |
@@ -880,7 +975,7 @@ The plugin looks again regularly. When it finds everything, it says `this node c
 |---|---|---|
 | the kernel is …, but the node plugin needs … or newer | An old kernel | Update the node, or [leave it out](installation.md#if-a-node-cannot-have-this) |
 | /sys/module/nvme_core/parameters/multipath does not exist | `nvme_tcp` is not loaded, or the kernel has no NVMe multipath | [Prepare the node](installation.md#3-prepare-the-nodes) |
-| NVMe multipath is switched off | A parameter of the kernel | Remove `nvme_core.multipath=N` from the kernel's parameters and restart the node |
+| NVMe multipath is switched off | A parameter of the kernel | Remove `nvme_core.multipath=N` from the kernel's parameters and [restart the node](#kubernetes-and-the-nodes) |
 | /dev/nvme-fabrics does not exist. Load the kernel module nvme_tcp when the node starts | The module is not loaded | [Load it at every start](installation.md#load-the-module-at-every-start) |
 | the firewall table … that keeps pods away from the NAS cannot be applied: … | The node's kernel has no nftables, or refuses it | Look for the module `nf_tables` on the node |
 | the firewall table … does not look as it should right after it was applied | Other software on the node changes firewall tables | Find it |
@@ -914,7 +1009,7 @@ These are warnings, or say what the program does. The agent's log is on the NAS,
 
 | Message | What it means |
 |---|---|
-| … was missing or changed. The agent has put it back | Something had removed the agent's firewall table or closed its port. If it happens often, look for the program that does it |
+| … was missing or changed. The agent has put it back | Something had removed the agent's firewall table or closed its port. If it happens often, look for the program that does it. If it was the storage port, and pods now get `Input/output error`, see step 4 of [When a pod does not come back](#when-a-pod-does-not-come-back) |
 | … is in place now | The agent has applied its firewall table or opened its port at its start. This is normal |
 | no volume can be attached until this is solved: … | The agent cannot protect its ports. Afterwards it says `volumes can be attached again` |
 | removed the agent's own firewall table …, because agent.toml says firewall = "external" | What you wanted |
@@ -933,7 +1028,8 @@ These are warnings, or say what the program does. The agent's log is on the NAS,
 | the agent cannot read the record of a volume, so it is listed without a node | One volume is `UNUSABLE`, see `agent volumes` |
 | … failed | A call of Kubernetes has failed. `reason=` in the same line is one of the messages above |
 | the firewall table … was missing or different and has been applied | The node plugin has repaired its table |
-| the disk has disappeared while it was written back: … | The connection was already over. This is normal after a restart of the NAS. See [What can get lost](#what-can-get-lost) |
+| the check has repaired errors in the file system: … | The check before the mount has changed the file system of a volume, for example after `node abandon`. If the rest says only `recovering journal` and a number of files, nothing was wrong. Otherwise files can be missing, so check the data of this volume |
+| the disk is gone. Whatever had not reached the NAS before that is lost, or the disk has disappeared while it was written back: … | The connection was already over. This is normal after a restart of the NAS. See [What can get lost](#what-can-get-lost) |
 | waiting for the work on this volume before the end | The node plugin was told to end, and finishes a volume first |
 | cannot wait for the running work: … | The node plugin was told to end and could not wait. The next one continues |
 
@@ -952,7 +1048,7 @@ the reason is at the end:
 |---|---|
 | Input/output error | A disk has failed, or the connection to the NAS has broken. Look at the disks in UGOS. After a restart of the NAS it goes away by itself |
 | No space left on device | Free some space, on the NAS or on the node, wherever the file is |
-| Read-only file system | The file system has stopped after an error. On the NAS, look at the storage pool in UGOS |
+| Read-only file system | The file system has stopped after an error. If the agent says it, look at the storage pool in UGOS. If a program in a pod says it, and the pod does not mount the volume read-only on purpose, the file system of the volume has stopped on the node: scale the program to zero, look [why the pod does not end](#when-a-pod-does-not-end), and run `node abandon` |
 | Permission denied, Operation not permitted | The container is not privileged. Compare with [compose.yaml](../deploy/compose/compose.yaml), or install the chart again |
 | No such file or directory | The agent's directory is not mounted into the container, or somebody has deleted something in it |
 | Device or resource busy | Something else uses it. Usually it goes away by itself |

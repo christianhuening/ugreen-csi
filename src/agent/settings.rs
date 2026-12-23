@@ -92,18 +92,8 @@ impl AgentSettings {
             allowed_clients,
             firewall,
         } = self;
-        if let Some(ipv4_address) = ipv4_written_as_ipv6(*storage_address) {
-            return Some(format!(
-                "storage_address = \"{storage_address}\" is an IPv4 address written as IPv6. Write the \
-                 plain IPv4 address {ipv4_address}"
-            ));
-        }
-        // The firewall rules name this address. With one of these, they would protect nothing.
-        if storage_address.is_unspecified() || storage_address.is_multicast() {
-            return Some(format!(
-                "storage_address = \"{storage_address}\" cannot be the address of one machine. \
-                 Write the fixed IP address of the NAS"
-            ));
+        if let Some(problem) = nft::problem_of_storage_address(*storage_address) {
+            return Some(format!("storage_address = \"{storage_address}\" {problem}"));
         }
         for (key, port) in [("nvme_port", nvme_port), ("agent_port", agent_port)] {
             if *port == 0 {

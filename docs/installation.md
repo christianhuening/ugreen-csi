@@ -137,6 +137,35 @@ sudo ls /var/lib/kubelet
 
 You should see `pods`, `plugins` and some more names.
 
+### Forbid Kubernetes to detach by force
+
+This is optional, but we recommend it. Kubernetes can [give up what a node has not written
+yet](operations.md#when-kubernetes-detaches-by-force), if the node is `NotReady` at the wrong moment. One option
+forbids that, for all volumes in the cluster. The price: the volumes of a dead node then never move to another node
+before you have [marked the dead one by hand](operations.md#when-a-node-is-dead).
+
+With k3s, create the directory `/etc/rancher/k3s/config.yaml.d` on every node with the role `control-plane`, and write
+this into the file `ugreen-csi.yaml` in it. **Do not do that on the other nodes: k3s does not start there with this
+file.**
+
+```yaml
+kube-controller-manager-arg+:
+  - disable-force-detach-on-timeout=true
+```
+
+Then restart k3s on this node, and see whether it uses the option:
+
+<!-- not tested: optional, and tried by hand in a virtual machine -->
+```
+sudo systemctl restart k3s
+sudo journalctl --unit k3s | grep --only-matching 'disable-force-detach-on-timeout=true'
+```
+
+You should see `disable-force-detach-on-timeout=true`. If you see nothing, k3s has not read the file. Compare its name
+and its directory.
+
+In other clusters, give the program `kube-controller-manager` the option `--disable-force-detach-on-timeout=true`.
+
 ## 4. Start the agent on the NAS
 
 ### Choose a directory

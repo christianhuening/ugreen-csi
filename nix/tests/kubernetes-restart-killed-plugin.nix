@@ -1,6 +1,6 @@
 # The node plugin is killed in the middle of a repair, again and again, while the database's container restarts. Every
-# container finds a mount in the pod's directory, and in the end the volume comes back. nix/tests/node.nix stops the
-# plugin right before each single step. Here it is the real container under a real kubelet.
+# container finds a mount in the pod's directory, and in the end the volume comes back. nix/tests/failures-steps.nix
+# stops the plugin right before each single step. Here it is the real container under a real kubelet.
 {
   lib,
   pkgs,

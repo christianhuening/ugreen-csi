@@ -84,7 +84,10 @@ struct Marker {
 
 #[derive(Debug, Error)]
 pub enum FilesError {
-    #[error("{} is missing. Is the NAS volume mounted, and has `agent init` run?", .path.display())]
+    #[error(
+        "{} is missing. Is the NAS volume mounted? Only if this directory was never prepared, run `agent init`",
+        .path.display()
+    )]
     MarkerMissing { path: PathBuf },
     #[error("{} exists already", .path.display())]
     MarkerExists { path: PathBuf },
@@ -122,11 +125,6 @@ pub enum FilesError {
     VolumeExists(VolumeId),
     #[error("{0} bytes is not a possible volume size")]
     InvalidSize(u64),
-    #[error("the volume has {current_bytes} bytes and cannot shrink to {requested_bytes}")]
-    Shrinking {
-        current_bytes: u64,
-        requested_bytes: u64,
-    },
     #[error(
         "cannot reserve {needed_bytes} bytes: the NAS volume has only {available_bytes} bytes left \
          beside the space that has to stay free"
@@ -432,14 +430,14 @@ impl VolumeFiles {
         created
     }
 
-    /// The path of the volume's data file, for exporting it. An error if anything but a regular file with the
-    /// recorded size is there. Call [`Self::finish_or_undo_growth`] first.
-    pub fn verify(&self, record: &VolumeRecord) -> Result<PathBuf, FilesError> {
-        self.open_verified(record)?;
-        Ok(self.data_path(record.id))
+    /// Whether the volume's data file is a regular file with the recorded size. Call this before every export, and
+    /// [`Self::finish_or_undo_growth`] before this.
+    pub fn verify(&self, record: &VolumeRecord) -> Result<(), FilesError> {
+        self.open_verified(record).map(drop)
     }
 
-    /// Makes a volume larger, also while it is in use. The new size is rounded like in [`rounded_size`].
+    /// Makes a volume larger, also while it is in use. The new size is rounded like in [`rounded_size`]. A smaller one
+    /// changes nothing.
     ///
     /// `record` changes only after the change is stored. If there is not enough space, the volume keeps its old
     /// size. After any other error `record.growing_to` may be left, and the growth is finished or undone by the
@@ -451,13 +449,7 @@ impl VolumeFiles {
         let data_path = self.data_path(record.id);
         let old_size = record.size_bytes;
         let new_size = rounded_size(new_size).ok_or(FilesError::InvalidSize(new_size))?;
-        if new_size < old_size {
-            return Err(FilesError::Shrinking {
-                current_bytes: old_size,
-                requested_bytes: new_size,
-            });
-        }
-        if new_size == old_size {
+        if new_size <= old_size {
             return Ok(());
         }
 
@@ -715,8 +707,7 @@ impl VolumeFiles {
         self.volumes_directory.join(format!("{prefix}{id}"))
     }
 
-    /// Where the volume's data file belongs, whatever is there. The fence needs no more. For everything else,
-    /// [`Self::verify`] returns it.
+    /// Where the volume's data file belongs, whatever is there. Before an export, call [`Self::verify`].
     pub(super) fn data_path(&self, id: VolumeId) -> PathBuf {
         self.volume_directory(id).join(DATA_FILE)
     }
@@ -1596,8 +1587,8 @@ mod tests {
         let agent = TestAgent::new();
         for size in [16 * MEBIBYTE, 100 * MEBIBYTE, GIBIBYTE] {
             let record = agent.created(&format!("pvc-{size}"), size);
-            let data_path = agent.files.verify(&record).unwrap();
-            assert_eq!(data_path, agent.data_path(record.id));
+            agent.files.verify(&record).unwrap();
+            let data_path = agent.data_path(record.id);
             for (name, expected) in [
                 ("Block size", "4096".to_string()),
                 ("Block count", (size / 4096).to_string()),
@@ -2373,7 +2364,7 @@ mod tests {
             ..record.clone()
         };
         for (call, result) in [
-            ("verify", agent.files.verify(&record).map(drop)),
+            ("verify", agent.files.verify(&record)),
             ("grow", agent.files.grow(&mut record, 32 * MEBIBYTE)),
             (
                 "finish_or_undo_growth",
@@ -2431,15 +2422,16 @@ mod tests {
     }
 
     #[test]
-    fn growth_refuses_to_shrink() {
+    fn growth_to_the_same_or_a_smaller_size_changes_nothing() {
         let agent = TestAgent::new();
         let mut record = agent.created("pvc-1", 32 * MEBIBYTE);
         let unchanged = record.clone();
-        let error = agent.files.grow(&mut record, 31 * MEBIBYTE).unwrap_err();
-        assert!(matches!(error, FilesError::Shrinking { .. }), "{error}");
-        agent.files.grow(&mut record, 32 * MEBIBYTE).unwrap();
-        assert_eq!(record, unchanged);
-        assert_eq!(agent.stored(), [unchanged]);
+        for size in [31 * MEBIBYTE, 32 * MEBIBYTE] {
+            agent.files.grow(&mut record, size).unwrap();
+            assert_eq!(record, unchanged);
+            assert_eq!(agent.stored(), std::slice::from_ref(&unchanged));
+            agent.files.verify(&record).unwrap();
+        }
     }
 
     /// Setting the size would turn a damaged volume into one that looks healthy.

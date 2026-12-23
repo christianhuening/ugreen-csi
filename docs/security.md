@@ -35,7 +35,9 @@ volumes.
 
 - It goes by the address. A machine in your network that takes the address of a node gets through.
 - Everything on an allowed node gets through, not only the driver. That is what the second barrier is for.
-- If something removes the table, the port can be open to others for up to 30 seconds.
+- If something removes the table, the port can be open to others for up to 30 seconds. That holds only while the
+  agent runs. If its container is stopped or does not start, the table stays, but nobody puts it back when
+  something removes it.
 - With `firewall = "external"` in `agent.toml` there is no table. Then you protect the ports yourself.
 
 ### 2. The firewall table on every node
@@ -52,6 +54,10 @@ port 4420 of the NAS.
 - It exists only on nodes with the node plugin. A node that you have [left
   out](installation.md#if-a-node-cannot-have-this) has no such table, but its address is allowed, because the
   controller may run there.
+- After a start of the node, the table is missing until the node plugin runs. Until then, ordinary pods on this
+  node can reach the port. On a new node, this includes the time for loading the image, and if that fails, it lasts
+  until somebody corrects it. To close this gap, add a rule of your own to the node's firewall that is loaded at
+  boot and drops forwarded traffic to port 4420 of the NAS.
 - Some networks for pods go around it, see [below](#when-a-barrier-is-missing).
 
 ### 3. One allowed node per volume
@@ -74,7 +80,8 @@ not attacks**, because the name is no secret, and anybody who reaches the port c
 
 With Cilium and similar networks, on nodes that are left out, and on the way through a Service in IPVS mode,
 only the third barrier is left, and that one does not stop an attacker. Add a network policy that forbids the
-pods to reach port 4420 of the NAS, or use a separate network for NAS and nodes.
+pods to reach port 4420 of the NAS. A separate network for NAS and nodes does not help here, because the traffic of
+the pods leaves with the address of their node.
 
 ## What the agent may do on the NAS
 

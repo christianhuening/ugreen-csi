@@ -3,7 +3,7 @@
 # 1. Install ugreen-csi first: deploy/compose/compose.yaml on the NAS, then the Helm chart.
 # 2. Fill in the password below, in the Secret. Without one, the database does not start.
 # 3. Choose the size of the volume, in the PersistentVolumeClaim. It can grow later but never shrink.
-# 4. Apply this file to a namespace of its own:
+# 4. Apply the file with your password to a namespace of its own. In the installation guide it is my-postgres.yaml:
 #
 #      kubectl create namespace postgres
 #      kubectl --namespace postgres apply --filename postgres.yaml
@@ -16,7 +16,8 @@
 # not make it faster.
 #
 # If the NAS crashes while the database is being created, before its pod is ready for the first time, the database may
-# never start, or refuse every client. Nothing is stored in it yet, so create it again:
+# never start, or refuse every client. Nothing is stored in it yet, so create it again, also with your password in the
+# file:
 #
 #      kubectl --namespace postgres delete --filename postgres.yaml
 #      kubectl --namespace postgres apply --filename postgres.yaml

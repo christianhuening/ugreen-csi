@@ -83,6 +83,7 @@ for a NAS with the address 192.0.2.10 and two nodes:
 
    ```
    kubectl create namespace ugreen-csi
+   kubectl label namespace ugreen-csi pod-security.kubernetes.io/enforce=privileged
    kubectl --namespace ugreen-csi apply --filename kubernetes-secret.yaml
    helm install ugreen-csi oci://ghcr.io/christianhuening/charts/ugreen-csi --version 0.1.0-test.12 \
      --namespace ugreen-csi --set storage.address=192.0.2.10

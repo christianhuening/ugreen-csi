@@ -187,7 +187,8 @@ file size, then set the new size, sync, store it, and tell the kernel. If the sp
 agent cuts the file back to its old size, which frees the partial reservation, stores the old size again and
 returns an error. The volume stays usable. If the agent is interrupted, it finishes the growth, or undoes it
 in the same way, before the next attach. If the sync fails, writes of the node may be lost, so the agent stores
-that next to the file, as after a failed `fsync` in the fence (see "Detaching: the fence"). Shrinking is refused.
+that next to the file, as after a failed `fsync` in the fence (see "Detaching: the fence"). A volume never
+shrinks: a request for a smaller size changes nothing and succeeds, and the answer has the real size.
 
 On the node: ask the kernel to rescan, **wait until the disk really has the new size**, run `resize2fs`, and
 check the result. If the size does not arrive, the call returns "unavailable" and never success, because
@@ -210,7 +211,7 @@ After a NAS restart, even the volume of a running database is `detached` for a w
 itself detaches a volume, it keeps a note: "was attached to X until the NAS restart". `agent volumes` shows
 it, and `agent delete` refuses such a volume until Kubernetes or the owner has detached it explicitly.
 
-The README explains how to use an existing volume again in a new cluster with a hand-written PersistentVolume.
+`docs/operations.md` explains how to use an existing volume again in a new cluster with a hand-written PersistentVolume.
 
 ### State of a volume
 
@@ -428,8 +429,8 @@ for the RAID, is one of the questions of the first step in "Order of work". If i
 exports when the NAS shuts down.
 
 **An idle database does not notice.** PostgreSQL stops only when it has to write, and the usual probe
-`pg_isready` still reports success on a dead disk. The PostgreSQL recipe in the README therefore contains a
-liveness probe that reads a file in the data directory, for example `cat "$PGDATA/PG_VERSION"`.
+`pg_isready` still reports success on a dead disk. The PostgreSQL example `deploy/examples/postgres.yaml` therefore
+contains a liveness probe that reads a file in the data directory: `cat "$PGDATA/PG_VERSION"`.
 
 Two rules for `ListVolumes`:
 
@@ -485,11 +486,11 @@ not encrypted. Version 1 therefore does not offer the login as protection and re
 2. **On every node:** the node plugin keeps an `nftables` table that stops ordinary pods from reaching port
    4420 on the NAS. Without it they could, because their traffic leaves with the node's address. Pods with
    host networking and privileged pods are not stopped. Pod networks that bypass the kernel's packet filter,
-   such as Cilium with eBPF host routing, are not covered either; the README says so and asks for a network
+   such as Cilium with eBPF host routing, are not covered either; `docs/security.md` says so and asks for a network
    policy there. The reference cluster uses flannel.
 3. **One allowed host per volume.** This prevents mistakes, not attacks: a host name is no secret.
 
-A separate network or VLAN for NAS and nodes is the strongest option, and the README recommends it.
+A separate network or VLAN for NAS and nodes is the strongest option, and `docs/security.md` recommends it.
 
 **The agent's API** is as powerful as root on the NAS, because the agent runs privileged with host networking.
 It accepts only mutual TLS with a certificate issued for the controller. `ugreen-csi agent init` creates the

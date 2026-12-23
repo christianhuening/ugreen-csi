@@ -8,8 +8,8 @@ repository = "https://github.com/christianhuening/ugreen-csi"
 publish = false
 
 [features]
-# For the VM tests and unit tests only, not part of the default package: programs that call parts of the driver,
-# and a stand-in for the kernel's target.
+# For the VM tests only, not part of the default package: programs that call parts of the driver, and the steps at which
+# a test can stop the node plugin.
 test-support = []
 
 [[bin]]

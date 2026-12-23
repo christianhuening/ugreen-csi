@@ -140,6 +140,23 @@ pub fn ipv4_written_as_ipv6(address: IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
+/// Why an address cannot be that of the NAS. With such an address, both tables would protect nothing. The caller puts the
+/// address in front of the text.
+pub fn problem_of_storage_address(address: IpAddr) -> Option<String> {
+    if let Some(ipv4_address) = ipv4_written_as_ipv6(address) {
+        Some(format!(
+            "is an IPv4 address written as IPv6. Write the plain IPv4 address {ipv4_address}"
+        ))
+    } else if address.is_unspecified() || address.is_multicast() {
+        Some(
+            "cannot be the address of one machine. Write the fixed IP address of the NAS"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 fn protocol(address: IpAddr) -> &'static str {
     match address {
         IpAddr::V4(_) => "ip",

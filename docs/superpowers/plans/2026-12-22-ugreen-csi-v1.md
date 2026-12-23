@@ -154,7 +154,7 @@ pub async fn run(program: &str, arguments: &[&OsStr], limit: Limit) -> Result<Ou
   directory, because Nix's build users may not open `/dev/kvm` on every machine (they may not on the development PC). Exit code and
   log file per test; several names run side by side.
 - [ ] CI: job `rust` (fmt, clippy, test, deny) on every push; job `vm-tests`, a matrix over `checks`, with KVM enabled on
-  `ubuntu-latest` as chalkos-k8s does it (udev rule for `/dev/kvm`). Commit, push the branch, CI job `rust` is green.
+  `ubuntu-latest` as other projects do it (udev rule for `/dev/kvm`). Commit, push the branch, CI job `rust` is green.
 
 ### Task 2: Gate: does the recovery chain work?
 
