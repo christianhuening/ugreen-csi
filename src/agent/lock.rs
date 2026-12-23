@@ -68,7 +68,7 @@ impl DirectoryLock {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::process::Command;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -77,7 +77,7 @@ mod tests {
 
     /// Takes a lock that has been given up. A process that another test is just starting can still have it for a
     /// moment, until it runs its program.
-    fn take_after_release(directory: &Path) -> Result<DirectoryLock, LockError> {
+    pub fn take_after_release(directory: &Path) -> Result<DirectoryLock, LockError> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match DirectoryLock::take(directory) {

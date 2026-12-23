@@ -321,6 +321,7 @@ pub(super) mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::agent::lock::tests::take_after_release;
     use crate::agent::settings::{Firewall, parse_client};
 
     const STORAGE_ADDRESS: &str = "192.0.2.10";
@@ -342,7 +343,9 @@ pub(super) mod tests {
             .iter()
             .map(|client| parse_client(client).unwrap())
             .collect();
-        init(directory, storage_address.parse().unwrap(), &clients)
+        init(directory, storage_address.parse().unwrap(), &clients)?;
+        drop(take_after_release(directory).unwrap());
+        Ok(())
     }
 
     /// The path and the mode of everything in a directory, sorted.

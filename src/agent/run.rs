@@ -404,12 +404,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::agent::lock::tests::take_after_release;
     use crate::agent::setup::init;
     use crate::test_log;
 
     fn initialise(directory: &Path) {
         let clients = ["192.0.2.11/32".parse().unwrap()];
         init(directory, "192.0.2.10".parse().unwrap(), &clients).unwrap();
+        drop(take_after_release(directory).unwrap());
     }
 
     #[tokio::test]
