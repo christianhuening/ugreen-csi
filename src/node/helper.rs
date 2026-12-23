@@ -250,11 +250,12 @@ mod tests {
 
     use super::*;
 
-    /// Runs a script that writes a line at its start and then waits for the file `released`. A lost write is noted in
-    /// the file `noted`.
+    /// Runs a script that writes a line at its start and then waits for the file `released`, or for the end of the test,
+    /// which deletes the directory. A lost write is noted in the file `noted`.
     async fn run_script(directory: &Path, end: &str, limit: Duration) -> Outcome {
-        let script =
-            format!("echo started >> started; while [ ! -e released ]; do sleep 0.01; done; {end}");
+        let script = format!(
+            "echo started >> started; while [ -e started ] && [ ! -e released ]; do sleep 0.01; done; {end}"
+        );
         let script = format!("cd \"$1\" && {{ {script}; }}");
         let arguments = [
             OsString::from("-c"),
