@@ -347,12 +347,18 @@ The plugin finds the volume's disks through `/sys` by volume ID, not by what is 
 
 1. Write everything back (`syncfs`, then `fsync` on the root directory) and check the result. The second call is
    needed: when ext4 has stopped after an error, Linux 6.12 reports success for `syncfs` although it writes nothing.
-   A dead disk skips this step.
+   A dead disk skips this step. Linux reports a lost write only once, so the plugin notes it in its memory and in its
+   record of the volume, as soon as Linux tells it and also if no call waits for it any more. Every later call then
+   fails as well, until somebody gives the volume up with the command below. **One exception:** when the disk is gone
+   or replaced, for example after a restart of the NAS, the note ends too. Then only a warning in the plugin's log still
+   tells of the loss. Only an error of these two calls counts as a lost write. After every other failure, for example if
+   somebody kills the process that writes back, the next call tries it again.
 2. Unmount until nothing is left. After a repair there are several layers.
 3. Open every disk of this volume that still exists exclusively. Only the answer "busy" means that something
-   still has the file system mounted, for example a monitoring pod. Then keep the connection and return an
-   error that says so. Deleting the connection now would lose data. A disk that no longer exists, or disappears at
-   any moment of the call, skips this step.
+   still has the file system mounted, for example a monitoring pod, or that an unmount from before a restart of the
+   plugin still waits for the NAS. Then keep the connection and return an error that says so and names the command
+   below. Deleting the connection now would lose data. A disk that no longer exists, or disappears at any moment of the
+   call, skips this step.
 4. Delete the connections and wait until they are gone.
 
 Steps 1 and 2 run in a separate process with a time limit, because they hang while the NAS is away. In that
@@ -377,7 +383,9 @@ state directory as the plugin.
 ### On the node: the end of the plugin
 
 When Kubernetes stops the plugin, work that has begun runs to its end first, also for calls that kubelet has
-already given up. Otherwise a check of a file system could be broken off in the middle.
+already given up. Otherwise a check of a file system could be broken off in the middle. The plugin also waits for a
+write-back whose call has given up, because Linux tells its error to nobody else. If Kubernetes loses patience and kills
+the plugin before that, an error that comes later is lost.
 
 ## After a NAS restart
 
@@ -443,6 +451,7 @@ Two rules for `ListVolumes`:
 | A cut-off node comes back | Its old name is refused, its queued writes fail, and it drops the disk |
 | A container on the node restarts | It gets the current mount |
 | ext4 on the node stops after an error in the file system | Pods that have the volume can still read it. It is given to no further pod, and unstage fails with a message that names `node abandon`. Before Linux 6.15 the node cannot see this state: a further pod still gets the volume, and unstage reports a general write error |
+| The NAS's disk refuses a write of a node | The application learns of it only if it waits for the write, as with any disk. Unstage fails from then on with a message that names `node abandon`, also after a restart of the plugin. This ends when the disk is gone, for example after a restart of the NAS: then only a warning in the plugin's log tells of the loss |
 | The backing file is missing or has the wrong size | The volume is not exported, with a clear error. The agent never creates a replacement |
 | The NAS volume fills up through other data | Volumes keep their reserved space |
 | The NAS gets a new address | Volumes wait. The NAS needs a fixed address, and the README says so |
@@ -645,3 +654,5 @@ All from 2026-12-22, from the recovery experiment, the first virtual-machine tes
 17. The recovery chain is tested with the real driver, and the times measured with it are given. The code of the first
     experiment is gone, its results are in `docs/recovery-chain.md`.
 18. The rule of three answers has a limit, which is now named: three lost answers in a row need a person.
+19. The plugin remembers that a write was lost, until a person gives the volume up or the disk is gone. Linux reports it
+    only once, so in a VM test the second unstage succeeded and gave the volume up without a word.

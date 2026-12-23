@@ -846,6 +846,7 @@ mod tests {
             generation: Generation(9),
             device: device(2),
             staging: PathBuf::from("/staging"),
+            write_error: None,
         };
         records.store(FIRST_VOLUME, &staged).unwrap();
         (directory, records)

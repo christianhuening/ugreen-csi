@@ -20,7 +20,7 @@
 //!
 //! Unstaging it takes these:
 //!
-//! 1. [`filesystem::sync`], unless the disk is dead or dies meanwhile.
+//! 1. [`filesystem::sync`], unless the disk is dead or dies meanwhile. A lost write is noted in the stage record.
 //! 2. [`mounts::unmount_all`].
 //! 3. [`nvme::NvmeHost::disk_use`] for every disk of the volume. If one is busy, stop here.
 //! 4. [`nvme::NvmeHost::delete_and_wait`] for every connection of the volume.
@@ -120,7 +120,7 @@ pub async fn run(settings: NodeSettings) -> Result<(), NodeError> {
 
     let machine = ThisNode {
         nvme: NvmeHost::default(),
-        records,
+        records: records.clone(),
         problem: problem.clone(),
     };
     let service = NodeService::new(machine, node_name, (storage_address, storage_port));
@@ -131,6 +131,9 @@ pub async fn run(settings: NodeSettings) -> Result<(), NodeError> {
     // The server has only waited for requests that are still open. If the rest takes too long as well, Kubernetes
     // ends the container.
     busy_volumes.wait_until_done().await;
+    // A write-back goes on after its call has given up, and its error would be lost together with this process.
+    helper::wait_for_syncs().await;
+    records.store_lost_writes();
     checking.abort();
     Ok(result?)
 }

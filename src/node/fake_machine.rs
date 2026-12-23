@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rustix::fs::StatVfs;
+use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -23,8 +24,10 @@ use super::nvme::{
     ConnectError, ConnectRequest, Connection, ControllerState, DeleteError, Disk, DiskUse,
     FindDiskError, TunedDisk,
 };
+use super::stage_record::{StageRecords, StagedVolume, WriteBack};
 use crate::names::{ExportName, Generation, InstanceId, VolumeId, host_identity};
 use crate::publish_context::PublishContext;
+use crate::test_log;
 
 const INSTANCE: InstanceId = InstanceId(Uuid::from_u128(0x0123_4567_89ab_4def_8123_4567_89ab_cdef));
 pub const VOLUME: VolumeId = VolumeId(Uuid::from_u128(0xaaaa_aaaa_0000_5000_8000_0000_0000_0001));
@@ -60,9 +63,11 @@ fn disk_of(generation: Generation) -> Disk {
     }
 }
 
-#[derive(Default)]
 pub struct FakeMachine {
     state: Mutex<State>,
+    /// The real ones, in a directory of this machine.
+    records: StageRecords,
+    pub plugin_directory: TempDir,
     /// Lets an operation go on that `waits_at` names.
     pub go_on: Notify,
 }
@@ -78,6 +83,12 @@ pub struct State {
     pub mounted_read_only: bool,
     /// The file system does not write any more, although its disk is alive.
     pub stopped_after_error: bool,
+    /// The operation with this beginning does not finish, because the NAS does not answer.
+    pub hangs_at: Option<&'static str>,
+    /// What the kernel tells the next `sync`, and only that one.
+    pub lost_write: Option<&'static str>,
+    /// The process of the last `sync` that has not finished.
+    pub unfinished_sync: Option<WriteBack>,
     pub disk_bytes: u64,
     pub file_system_bytes: u64,
     pub check_result: Option<CheckResult>,
@@ -103,6 +114,9 @@ impl Default for State {
             mounts: Vec::new(),
             mounted_read_only: false,
             stopped_after_error: false,
+            hangs_at: None,
+            lost_write: None,
+            unfinished_sync: None,
             disk_bytes: GIBIBYTE,
             file_system_bytes: GIBIBYTE,
             check_result: None,
@@ -139,7 +153,25 @@ impl State {
     }
 }
 
+impl Default for FakeMachine {
+    fn default() -> Self {
+        test_log::start();
+        let plugin_directory = tempfile::tempdir().unwrap();
+        Self {
+            state: Mutex::default(),
+            records: StageRecords::open(plugin_directory.path()).unwrap(),
+            plugin_directory,
+            go_on: Notify::default(),
+        }
+    }
+}
+
 impl FakeMachine {
+    /// Afterwards, only what is stored on the node's disk is still known.
+    pub fn restart_plugin(&mut self) {
+        self.records = StageRecords::open(self.plugin_directory.path()).unwrap();
+    }
+
     /// A volume that is staged with this generation and shown to these pods.
     pub fn with_volume(generation: u64, pods: &[&str]) -> Self {
         let machine = Self::default();
@@ -185,6 +217,16 @@ impl FakeMachine {
         }
         if is_named(state.fails_at) {
             return Err(io::Error::other(format!("{operation} fails")));
+        }
+        Ok(())
+    }
+
+    fn hang_if_asked(&self, task: &'static str, path: &Path) -> Result<(), HelperError> {
+        if self.state().hangs_at == Some(task) {
+            return Err(HelperError::TimedOut {
+                task,
+                path: path.to_path_buf(),
+            });
         }
         Ok(())
     }
@@ -338,8 +380,18 @@ impl Machine for FakeMachine {
         staging: &Path,
         _options: &MountOptions,
     ) -> io::Result<MountEntry> {
-        let generation = disk.tuned.disk.export.generation;
+        let is_already_mounted = disk.is_already_mounted;
+        let Disk { device, export, .. } = disk.tuned.disk;
+        let generation = export.generation;
         self.perform_in_time(format!("mount {generation}")).await?;
+        let staged = StagedVolume {
+            generation,
+            device,
+            staging: staging.to_path_buf(),
+            write_error: None,
+        };
+        self.records
+            .store_before_mount(export.volume, staged, is_already_mounted)?;
         self.state()
             .mounts
             .push((staging.to_path_buf(), generation));
@@ -380,26 +432,51 @@ impl Machine for FakeMachine {
         Ok(())
     }
 
-    async fn sync(&self, path: &Path) -> Result<(), HelperError> {
+    async fn sync(
+        &self,
+        volume: VolumeId,
+        generation: Option<Generation>,
+        mount: &MountEntry,
+    ) -> Result<(), HelperError> {
+        let path = &mount.mount_point;
+        let write_back =
+            generation.map(|generation| self.records.begin_write_back(volume, generation, mount));
         self.perform_in_time(format!("sync {}", path.display()))
-            .await?;
-        Ok(())
+            .await
+            .map_err(|error| HelperError::Failed(error.to_string()))?;
+        if let Some(reason) = self.state().lost_write.take() {
+            if let Some(write_back) = write_back {
+                write_back.note_lost_write(reason);
+            }
+            return Err(HelperError::WriteLost(reason.to_string()));
+        }
+        let result = self.hang_if_asked("sync", path);
+        if result.is_err() {
+            self.state().unfinished_sync = write_back;
+        }
+        result
+    }
+
+    fn write_error(&self, volume: VolumeId, mount: &MountEntry) -> Option<String> {
+        self.records.write_error(volume, mount.device)
     }
 
     async fn unmount_all(&self, path: &Path) -> Result<(), HelperError> {
         self.perform_in_time(format!("unmount {}", path.display()))
             .await?;
+        // As in the kernel, the mount can no longer be seen while its file system still writes.
         self.state()
             .mounts
             .retain(|(mount_point, _)| mount_point != path);
-        Ok(())
+        self.hang_if_asked("unmount", path)
     }
 
     fn remove_directory(&self, path: &Path) -> io::Result<()> {
         self.perform(format!("remove {}", path.display()))
     }
 
-    fn forget(&self, _volume: VolumeId) -> io::Result<()> {
-        self.perform("forget".to_string())
+    fn forget(&self, volume: VolumeId) -> io::Result<()> {
+        self.perform("forget".to_string())?;
+        self.records.remove(volume)
     }
 }

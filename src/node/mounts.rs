@@ -342,14 +342,13 @@ pub async fn mount_ext4(
     let is_already_mounted = disk.is_already_mounted;
     let mount = on_blocking_thread(move || {
         let found = &disk.tuned.disk;
-        records.store(
-            found.export.volume,
-            &StagedVolume {
-                generation: found.export.generation,
-                device: found.device,
-                staging: staging.clone(),
-            },
-        )?;
+        let staged = StagedVolume {
+            generation: found.export.generation,
+            device: found.device,
+            staging: staging.clone(),
+            write_error: None,
+        };
+        records.store_before_mount(found.export.volume, staged, is_already_mounted)?;
         step::before(Step::Mount);
         rustix::mount::mount(
             found.path(),
@@ -368,7 +367,7 @@ pub async fn mount_ext4(
     .await?;
     // If it is the same file system as before, an error that nobody has received yet still counts.
     if !is_already_mounted {
-        filesystem::forget_sync(path);
+        filesystem::forget_sync(&mount.mount_point);
     }
     Ok(mount)
 }

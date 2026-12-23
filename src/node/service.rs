@@ -348,6 +348,7 @@ impl From<VolumeError> for Status {
             | VolumeError::FileSystemStopped(_)
             | VolumeError::ReadOnly
             | VolumeError::NotWrittenBack { .. }
+            | VolumeError::WriteLost { .. }
             | VolumeError::StillInUse { .. }
             | VolumeError::Connect(_)
             | VolumeError::FindDisk(_)

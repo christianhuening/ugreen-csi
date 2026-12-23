@@ -122,7 +122,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             mounts::unmount_all(Path::new(path), wait(seconds)?).await?;
         }
         ["sync", path, seconds] => {
-            filesystem::sync(Path::new(path), wait(seconds)?).await?;
+            filesystem::sync(Path::new(path), wait(seconds)?, |_reason| {}).await?;
         }
         ["grow", volume, required_bytes, seconds] => {
             let required_bytes = Some(required_bytes.parse()?).filter(|bytes| *bytes != 0);

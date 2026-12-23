@@ -19,7 +19,7 @@ use super::nvme::{
 };
 use super::stage_record::StageRecords;
 use super::{on_blocking_thread, while_doing};
-use crate::names::{ExportName, VolumeId};
+use crate::names::{ExportName, Generation, VolumeId};
 
 /// How long to wait for the kernel or the NAS. Kubernetes waits for two minutes for an answer. What takes longer
 /// goes on, and the next call finds its result or waits for it.
@@ -87,7 +87,16 @@ pub trait Machine: Send + Sync + 'static {
 
     /// Shows a staging mount in a pod's directory, which is created if it does not exist.
     fn show_in_pod(&self, staging: &MountEntry, target: &Path, read_only: bool) -> io::Result<()>;
-    fn sync(&self, path: &Path) -> impl Future<Output = Result<(), HelperError>> + Send;
+    /// Writes a mounted disk back. Notes at once if something is lost, because the kernel tells it only once. Without a
+    /// `generation`, it is not a disk of this volume, and nothing is noted.
+    fn sync(
+        &self,
+        volume: VolumeId,
+        generation: Option<Generation>,
+        mount: &MountEntry,
+    ) -> impl Future<Output = Result<(), HelperError>> + Send;
+    /// Why something that was written to the mounted disk is lost, as far as it is noted.
+    fn write_error(&self, volume: VolumeId, mount: &MountEntry) -> Option<String>;
     fn unmount_all(&self, path: &Path) -> impl Future<Output = Result<(), HelperError>> + Send;
     /// Removes an empty directory, if it exists.
     fn remove_directory(&self, path: &Path) -> io::Result<()>;
@@ -203,8 +212,24 @@ impl Machine for ThisNode {
         }
     }
 
-    async fn sync(&self, path: &Path) -> Result<(), HelperError> {
-        filesystem::sync(path, limit::SYNC).await
+    async fn sync(
+        &self,
+        volume: VolumeId,
+        generation: Option<Generation>,
+        mount: &MountEntry,
+    ) -> Result<(), HelperError> {
+        let write_back =
+            generation.map(|generation| self.records.begin_write_back(volume, generation, mount));
+        filesystem::sync(&mount.mount_point, limit::SYNC, move |reason| {
+            if let Some(write_back) = write_back {
+                write_back.note_lost_write(reason);
+            }
+        })
+        .await
+    }
+
+    fn write_error(&self, volume: VolumeId, mount: &MountEntry) -> Option<String> {
+        self.records.write_error(volume, mount.device)
     }
 
     async fn unmount_all(&self, path: &Path) -> Result<(), HelperError> {

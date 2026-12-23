@@ -392,10 +392,16 @@ fn change_one(entry: BorrowedFd<'_>, permissions: Mode, group: Gid) -> io::Resul
 /// whether it reached the NAS. If the time is up or the future is dropped, the work goes on, and the next call
 /// waits for it and gets its error.
 ///
-/// The kernel reports lost data only once: after an error, the next call can succeed although data is missing.
-/// [`forget_sync`] is for the time when another file system is mounted at `path`.
-pub async fn sync(path: &Path, limit: Duration) -> Result<(), HelperError> {
-    helper::run(Task::Sync, path, limit).await.map(drop)
+/// The kernel reports lost data only once: after [`HelperError::WriteLost`], the next call can succeed although data
+/// is missing. So `note` gets the reason, as soon as it is known and also if nobody waits for it any more.
+///
+/// `forget_sync` is for the time when another file system is mounted at `path`.
+pub async fn sync(
+    path: &Path,
+    limit: Duration,
+    note: impl FnOnce(&str) + Send + 'static,
+) -> Result<(), HelperError> {
+    helper::sync(path, limit, note).await.map(drop)
 }
 
 /// Makes sure that the next [`sync`] of `path` does not get the error of the file system that was there before.
@@ -403,24 +409,32 @@ pub(super) fn forget_sync(path: &Path) {
     helper::forget(Task::Sync, path);
 }
 
+#[derive(Debug, Error)]
+pub(super) enum SyncError {
+    /// The kernel could not write something back. It tells that only once.
+    #[error(transparent)]
+    WriteLost(io::Error),
+    /// The kernel was not even asked, so it can still tell what is lost.
+    #[error(transparent)]
+    NotDone(#[from] io::Error),
+}
+
 /// The part of [`sync`] that runs in a process of its own.
-pub(super) fn sync_here(path: &Path) -> io::Result<()> {
+pub(super) fn sync_here(path: &Path) -> Result<(), SyncError> {
     let action = format!("cannot write back {}", path.display());
     // Without a mount, this would write back the node's own disk and report success.
     let Some(mount) = top_mount(path)? else {
-        return Err(while_doing(action)(io::Error::other(
-            "nothing is mounted there",
-        )));
+        let error = io::Error::other("nothing is mounted there");
+        return Err(while_doing(action)(error).into());
     };
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    rustix::fs::open(&mount.mount_point, flags, Mode::empty())
-        .and_then(|root| {
-            rustix::fs::syncfs(&root)?;
-            // When ext4 has stopped after an error, kernels before 6.15 write nothing any more and yet report
-            // success. This second question they answer with an error.
-            rustix::fs::fsync(&root)
-        })
-        .map_err(while_doing(action))
+    let root = rustix::fs::open(&mount.mount_point, flags, Mode::empty())
+        .map_err(while_doing(action.clone()))?;
+    rustix::fs::syncfs(&root)
+        // When ext4 has stopped after an error, kernels before 6.15 write nothing any more and yet report success.
+        // This second question they answer with an error.
+        .and_then(|()| rustix::fs::fsync(&root))
+        .map_err(|error| SyncError::WriteLost(while_doing(action)(error)))
 }
 
 #[cfg(test)]
@@ -584,6 +598,7 @@ mod tests {
     fn nothing_is_written_back_where_nothing_is_mounted() {
         let directory = tempfile::tempdir().unwrap();
         let error = sync_here(directory.path()).unwrap_err();
+        assert!(matches!(error, SyncError::NotDone(_)), "{error}");
         assert!(error.to_string().contains("nothing is mounted"), "{error}");
     }
 }

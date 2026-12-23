@@ -52,8 +52,7 @@ in
         t.assertLess(mebibyte, 32)
         hanging = Attachment(volume, client)
         start_writer(client, hanging.connect())
-        # Holds up writes for an hour, but no flush, which would hold up the agent's records as well.
-        change_disk(spot, f"delay {DISK} {spot} 0 {DISK} {spot} 3600000 {DISK} {spot} 0")
+        let_writes_hang(spot)
         client.succeed("sleep 1")
         code, message = refused("Detach", volume_id=volume, node_name="client")
         t.assertEqual(code, "DeadlineExceeded")
