@@ -384,7 +384,7 @@ async fn write_back(
     volume: VolumeId,
     path: &Path,
 ) -> Result<(), VolumeError> {
-    restore_request_timeouts(machine, volume).await?;
+    restore_request_timeouts(machine, volume).await;
     let living_mount = || -> io::Result<Option<(MountEntry, Option<Generation>)>> {
         let mount = machine.top_mount(path)?;
         Ok(match machine.staged_disk(volume, mount.as_ref())? {
@@ -453,16 +453,20 @@ fn is_connection_down(
 /// When a disk disappears, work on it fails a moment before the kernel stops showing it.
 const TIME_TO_DISAPPEAR: Duration = Duration::from_secs(1);
 
-/// Before the volume is written back, which can take long. If this fails, the attempt to write back says better why.
-async fn restore_request_timeouts(machine: &impl Machine, volume: VolumeId) -> io::Result<()> {
-    for connection in machine.connections_of(volume)? {
+/// Before the volume is written back, which can take long. This never fails: if there is something to write back, the
+/// attempt says better what is wrong, and otherwise nothing is.
+async fn restore_request_timeouts(machine: &impl Machine, volume: VolumeId) {
+    let connections = machine.connections_of(volume).unwrap_or_else(|error| {
+        tracing::warn!(%volume, "{error}");
+        Vec::new()
+    });
+    for connection in connections {
         if connection.state.is_alive()
             && let Err(error) = machine.restore_request_timeout(&connection.export).await
         {
             tracing::warn!(%volume, "{error}");
         }
     }
-    Ok(())
 }
 
 async fn disk_use(machine: &impl Machine, disk: &Disk) -> Result<DiskUse, HelperError> {
@@ -519,7 +523,7 @@ fn living_disk_at(
             alive: true,
         } => {}
         StagedDisk::Mounted { alive: false, .. } => return Err(VolumeError::DiskGone),
-        // Not the same as "not mounted": after that answer, Kubernetes would never ask for the new size again.
+        // Not the same as "not mounted": the message names the place where a person has to remove the other mount.
         StagedDisk::Mounted {
             generation: None,
             alive: true,
@@ -646,6 +650,14 @@ mod tests {
         let machine = shortened(&[], Some(RESTORED));
         unstage_volume(&machine).await.unwrap();
         assert_eq!(machine.done().last().unwrap(), "forget");
+    }
+
+    /// After a restart of a node whose kernel has not loaded `nvme_tcp`.
+    #[tokio::test]
+    async fn an_empty_directory_can_go_although_the_connections_cannot_be_listed() {
+        let machine = FakeMachine::default();
+        machine.state().hides_connections = true;
+        unpublish_volume(&machine).await.unwrap();
     }
 
     #[tokio::test]

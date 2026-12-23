@@ -409,8 +409,8 @@ disk of the NAS hangs. With the reset it takes about a minute at most. If the NA
 again after the reset. Only then does the command shorten the disk's I/O timeout to 5 seconds, and resets once more.
 
 Somebody can interrupt the command, and then the connection stays in use and needs its 600 seconds. While the NAS is
-away, the command therefore leaves the timeout alone. If it is interrupted later, the next stage, publish or unstage
-call sets the timeout right again.
+away, the command therefore leaves the timeout alone. If it is interrupted later, the next stage, publish, unpublish
+or unstage call sets the timeout right again.
 
 The command runs in the plugin's container. If the plugin has ended while its write-back hangs in the kernel, this
 container can neither start again nor be entered. `hostPID` does not change that. The way out needs no restart of the

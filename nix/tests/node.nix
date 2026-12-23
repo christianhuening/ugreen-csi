@@ -299,9 +299,9 @@ in
         # the NAS, also the list of free blocks. Reading the file is not enough.
         client.succeed(f"echo is safe > '{THREE}/file'; sync --file-system '{THREE}'")
         nas.block()
-        shorten_request_timeout()
         within_5_seconds(client, f"echo will be lost > '{THREE}/file'")
         for leave in [lambda: volume.unpublish(THREE), volume.unstage]:
+            shorten_request_timeout()
             t.assertIn("node abandon", expect_error("Unavailable", leave))
             t.assertEqual(request_timeout(), "600000")
         client.fail(f"echo wrong | {abandon}")

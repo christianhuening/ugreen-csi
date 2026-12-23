@@ -90,6 +90,8 @@ pub struct State {
     /// The process of the last `sync` that has not finished.
     pub unfinished_sync: Option<WriteBack>,
     pub request_timeout_is_short: bool,
+    /// The kernel has no directory for connections.
+    pub hides_connections: bool,
     pub disk_bytes: u64,
     pub file_system_bytes: u64,
     pub check_result: Option<CheckResult>,
@@ -119,6 +121,7 @@ impl Default for State {
             lost_write: None,
             unfinished_sync: None,
             request_timeout_is_short: false,
+            hides_connections: false,
             disk_bytes: GIBIBYTE,
             file_system_bytes: GIBIBYTE,
             check_result: None,
@@ -306,6 +309,9 @@ impl Machine for FakeMachine {
 
     fn connections_of(&self, _volume: VolumeId) -> io::Result<Vec<Connection>> {
         let state = self.state();
+        if state.hides_connections {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let connections = state.connections.iter();
         Ok(connections
             .map(|(generation, state)| Connection {
